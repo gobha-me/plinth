@@ -14,6 +14,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  main-red-script-tests:
+    name: main red alert script tests
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Test alert scripts when GitHub configuration changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          changed_files=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" -- .github/)
+          if [[ -z "$changed_files" ]]; then
+            echo "Skipping main red alert script tests: no changes under .github/."
+            exit 0
+          fi
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
   quality:
     name: formatting and static analysis
     runs-on: ubuntu-24.04
@@ -1326,30 +1353,73 @@ jobs:
     needs: [postgres-standard, asan-ubsan, tsan]
     if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'gobha-me/plinth' }}
     permissions:
+      contents: read
+      actions: read
       issues: write
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     concurrency:
-      group: ci-main-red-issue
+      group: ci-main-red-issue-${{ github.run_id }}
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Open or update the main diagnostics issue
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_SHA: ${{ github.sha }}
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
-          # Failure, cancellation (including run cancellation), and explicit timeout are red.
-          # Needs normally reports timeouts as cancelled or failure; handle timed_out explicitly too.
-          red_lanes=$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled" or .value.result == "timed_out") | [.key, .value.result] | @tsv' <<< "$NEEDS_JSON")
-          [[ -n "$red_lanes" ]] || exit 0
+          scratch_dir=$(mktemp -d /tmp/engine-cond-XXXX)
+          trap 'rm -rf "$scratch_dir"' EXIT
+          needs_file="$scratch_dir/needs.json"
+          body_file="$scratch_dir/body"
+          printf '%s\n' "$NEEDS_JSON" > "$needs_file"
 
-          body_file=$(mktemp)
-          trap 'rm -f "$body_file"' EXIT
+          newer_run_exists=false
+          superseded_state="unknown (not checked; no cancelled lanes)"
+          if jq -e 'any(.[]; .result == "cancelled")' "$needs_file" > /dev/null; then
+            if newer_run_exists=$(python3 .github/scripts/main_red_newer_run.py); then
+              if [[ "$newer_run_exists" == true ]]; then
+                superseded_state="yes"
+              else
+                superseded_state="no"
+              fi
+            else
+              echo "::warning::Newer main run lookup failed; alerting on cancelled lanes."
+              newer_run_exists=false
+              superseded_state="unknown (lookup failed)"
+            fi
+          fi
+          decision=$(python3 .github/scripts/main_red_decide.py --needs-json "$needs_file" --newer-run-exists "$newer_run_exists")
+          case "$decision" in
+            green) exit 0 ;;
+            skip-superseded)
+              echo "Skipping main red alert: run $RUN_ID was superseded by a newer push to main; its cancelled lanes are not red."
+              exit 0
+              ;;
+            alert)
+              if [[ "$newer_run_exists" == true ]]; then
+                echo "Skipped cancelled lanes: run $RUN_ID was superseded by a newer push to main; alerting on failed or timed out lanes."
+              fi
+              ;;
+            *) echo "::error::Unknown main red decision: $decision" >&2; exit 1 ;;
+          esac
+          python3 .github/scripts/main_red_decide.py --needs-json "$needs_file" \
+            --newer-run-exists "$newer_run_exists" --lanes > "$scratch_dir/lanes"
+
+          list_open_issues() {
+            gh api --paginate "repos/$GH_REPO/issues?state=open&labels=$encoded_labels&per_page=100" \
+              --jq '.[] | select(.pull_request == null) | .number' | jq -s .
+          }
 
           gh label create ci-main-red --color B60205 --description "A non-required diagnostics lane is red on main" --force
 
@@ -1361,20 +1431,44 @@ jobs:
               *) echo "::error::Unknown diagnostics lane: $lane" >&2; exit 1 ;;
             esac
             gh label create "$lane_label" --color B60205 --description "$lane_description" --force
-            printf '[Engine Lead]\n\nWorkflow run: %s\nSHA: %s\nLane: %s\nResult: %s\n' \
-              "$RUN_URL" "$RUN_SHA" "$lane" "$result" > "$body_file"
-
-            issue_number=$(gh issue list --state open --label ci-main-red --label "$lane_label" --limit 100 --json number | jq -r 'sort_by(.number) | first | .number // empty')
-            if [[ -n "$issue_number" ]]; then
-              gh issue comment "$issue_number" --body-file "$body_file"
-            else
-              gh issue create --title "Main CI diagnostics lane red: $lane" --label ci-main-red --label "$lane_label" --body-file "$body_file"
-              issue_numbers=$(gh issue list --state open --label ci-main-red --label "$lane_label" --limit 100 --json number | jq -r 'sort_by(.number) | .[].number')
-              canonical_issue=${issue_numbers%%$'\n'*}
-              while read -r duplicate_issue; do
-                if [[ -n "$duplicate_issue" && "$duplicate_issue" != "$canonical_issue" ]]; then
-                  gh issue close "$duplicate_issue" --comment "[Engine Lead] This issue duplicates #$canonical_issue."
-                fi
-              done <<< "$issue_numbers"
+            printf '[Engine Lead]\n\nWorkflow run: %s\nSHA: %s\nLane: %s\nResult: %s\nSuperseded by newer push to main: %s\n' \
+              "$RUN_URL" "$RUN_SHA" "$lane" "$result" "$superseded_state" > "$body_file"
+            if [[ "$result" == cancelled ]]; then
+              if [[ "$superseded_state" == no ]]; then
+                echo "Lane was cancelled; no newer run on main exists." >> "$body_file"
+              else
+                echo "Lane was cancelled; superseded state unknown (lookup failed)." >> "$body_file"
+              fi
             fi
-          done <<< "$red_lanes"
+
+            encoded_labels=$(jq -rn --arg labels "ci-main-red,$lane_label" '$labels | @uri')
+            open_issues=$(list_open_issues)
+            created_issue=""
+            if [[ $(jq 'length' <<< "$open_issues") == 0 ]]; then
+              created_url=$(gh issue create --title "Main CI diagnostics lane red: $lane" \
+                --label ci-main-red --label "$lane_label" --body-file "$body_file")
+              created_issue=${created_url##*/}
+              [[ "$created_issue" =~ ^[0-9]+$ ]] || { echo "::error::Invalid created issue URL" >&2; exit 1; }
+            fi
+
+            list_open_issues | python3 .github/scripts/main_red_decide.py --converge > "$scratch_dir/convergence"
+            keeper=""
+            while read -r action number; do
+              case "$action" in
+                keeper)
+                  [[ "$number" != none ]] || { echo "::error::No open main red issue after convergence" >&2; exit 1; }
+                  keeper=$number
+                  ;;
+                close)
+                  if ! gh issue close "$number" --comment "[Engine Lead] This issue duplicates #$keeper."; then
+                    state=$(gh issue view "$number" --json state --jq '.state')
+                    [[ "$state" == CLOSED ]] || { echo "::error::Unable to close duplicate issue #$number" >&2; exit 1; }
+                  fi
+                  ;;
+                *) echo "::error::Unknown convergence action: $action" >&2; exit 1 ;;
+              esac
+            done < "$scratch_dir/convergence"
+            if [[ "$created_issue" != "$keeper" ]]; then
+              gh issue comment "$keeper" --body-file "$body_file"
+            fi
+          done < "$scratch_dir/lanes"
