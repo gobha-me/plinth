@@ -12,27 +12,6 @@
 
 namespace plinth::js {
 
-auto inject_sync_fn(JSContext* ctx, const char* ns, const char* name,
-                    JSCFunction* fn, int argc_hint) -> void {
-  JSValue global = JS_GetGlobalObject(ctx);
-
-  // Re-use an existing namespace object if one already lives on
-  // globalThis (e.g. register_crypto running after register_log has
-  // already created `log`). Create a fresh object otherwise.
-  JSValue ns_obj = JS_GetPropertyStr(ctx, global, ns);
-  if (JS_IsUndefined(ns_obj) || !JS_IsObject(ns_obj)) {
-    JS_FreeValue(ctx, ns_obj);
-    ns_obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, global, ns, JS_DupValue(ctx, ns_obj));
-  }
-
-  JSValue jsfn = JS_NewCFunction(ctx, fn, name, argc_hint);
-  JS_SetPropertyStr(ctx, ns_obj, name, jsfn);
-
-  JS_FreeValue(ctx, ns_obj);
-  JS_FreeValue(ctx, global);
-}
-
 // 0.3.5 (ICD-0.3.5 §N.43 + §Security Constraints 5). Delete
 // `globalThis.eval` and `globalThis.Function` so extension script
 // sources cannot construct a dynamic code path outside the kernel

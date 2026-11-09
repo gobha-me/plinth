@@ -595,6 +595,7 @@ add_executable(plinth
   src/kernel/js/db_silent_audit.cpp
   src/kernel/js/runtime_pool.cpp
   src/kernel/js/stdlib_inject.cpp
+  src/kernel/js/sync_function.cpp
   src/kernel/js/conversion.cpp
   src/kernel/js/run_on_context.cpp
   src/kernel/js/stdlib/log_bindings.cpp
@@ -948,6 +949,7 @@ add_executable(plinth_tests
   src/kernel/js/db_silent_audit.cpp
   src/kernel/js/runtime_pool.cpp
   src/kernel/js/stdlib_inject.cpp
+  src/kernel/js/sync_function.cpp
   src/kernel/js/conversion.cpp
   src/kernel/js/run_on_context.cpp
   src/kernel/js/stdlib/log_bindings.cpp
@@ -2201,8 +2203,8 @@ if(PLINTH_DEVELOPER_TEST_DISCOVERY)
 endif()
 
 # ─── parser libFuzzer harness (opt-in via -DPLINTH_FUZZ=ON, Clang only) ──
-# The QuickJS crypto corpus above is a separate deterministic CTest target
-# exercised by sanitizer CI. This parser-only libFuzzer target remains local.
+# DB-free crypto replay is also built by the regular matrix. Its mutation
+# fuzzers are opt-in and can be built independently from tests/fuzz.
 option(PLINTH_FUZZ "Build libFuzzer harnesses (Clang only)" OFF)
 if(PLINTH_FUZZ)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -2225,6 +2227,8 @@ if(PLINTH_FUZZ)
       "PLINTH_FUZZ=ON requires Clang; compiler is ${CMAKE_CXX_COMPILER_ID}")
   endif()
 endif()
+
+add_subdirectory(tests/fuzz)
 
 # ─── Benchmarks (opt-in via -DPLINTH_BENCHMARKS=ON) ──────────
 # Validates ICD-0.2.2 §Performance Targets (< 1μs Tier 1, < 1ms Tier 2).
