@@ -19,6 +19,7 @@ package wssub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -30,6 +31,8 @@ import (
 
 	"github.com/gobha-me/plinth/load-harness/internal/observe"
 )
+
+const writeTimeout = 5 * time.Second
 
 // Subscriber wraps one /ws/events connection subscribed to a single
 // channel. The receive loop owns conn; writes (subscribe,
@@ -68,7 +71,9 @@ func Dial(id int, httpBase, sessionToken, channel string,
 		return nil, fmt.Errorf("wssub sub=%d dial: %w", id, err)
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(dialTimeout))
+	handshakeDeadline := time.Now().Add(dialTimeout)
+	_ = conn.SetReadDeadline(handshakeDeadline)
+	_ = conn.SetWriteDeadline(handshakeDeadline)
 	if err := conn.WriteJSON(map[string]any{
 		"type":  "auth",
 		"token": sessionToken,
@@ -205,6 +210,7 @@ func (s *Subscriber) observe(raw []byte) {
 		// pong without the field is treated as stale and the next
 		// heartbeat interval closes the conn with heartbeat_timeout.
 		s.writeMu.Lock()
+		_ = s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		_ = s.conn.WriteJSON(map[string]any{
 			"type":      "pong",
 			"timestamp": int64(frame.Timestamp),
@@ -224,18 +230,18 @@ func (s *Subscriber) observe(raw []byte) {
 	})
 }
 
-// Close sends an unsubscribe frame (best effort) and tears down the
-// WS connection. Safe to call multiple times; errors are logged,
-// never returned.
+// Close attempts a graceful shutdown within a write deadline, then closes
+// the socket even if the peer has stopped reading.
 func (s *Subscriber) Close() error {
+	deadline := time.Now().Add(writeTimeout)
 	s.writeMu.Lock()
-	_ = s.conn.WriteJSON(map[string]any{
+	defer s.writeMu.Unlock()
+	_ = s.conn.SetWriteDeadline(deadline)
+	unsubscribeErr := s.conn.WriteJSON(map[string]any{
 		"type":     "unsubscribe",
 		"channels": []string{s.channel},
 	})
-	_ = s.conn.WriteMessage(websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-	s.writeMu.Unlock()
-	return s.conn.Close()
+	closeFrameErr := s.conn.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline)
+	return errors.Join(unsubscribeErr, closeFrameErr, s.conn.Close())
 }
-

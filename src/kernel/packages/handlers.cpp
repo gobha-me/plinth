@@ -266,10 +266,15 @@ auto handle_post_packages(
     if (!f.package_id.empty()) {
       body["id"] = f.package_id;
     }
+    if (f.fresh_install) {
+      body["fresh_install"] = true;
+    }
     cb(json_resp(failure_to_status(f.failed_at, f.kind), body));
     return;
   }
-  cb(json_resp(drogon::k201Created, record_to_json(*r)));
+  auto body = record_to_json(*r);
+  body["fresh_install"] = r->fresh_install;
+  cb(json_resp(drogon::k201Created, body));
 }
 
 // ─── GET /api/packages ───────────────────────────────────────────────
@@ -522,7 +527,9 @@ auto handle_delete_package(
       .generation_registry = cfg.generation_registry,
   };
 
-  auto r = uninstall_package(id, confirmed, ctx);
+  const bool require_current =
+      req->getHeader("x-plinth-require-current-package") == "true";
+  auto r = uninstall_package(id, confirmed, ctx, require_current);
   if (!r.has_value()) {
     cb(json_resp(transition_failure_to_status(r.error()),
                  patch_error_body(r.error())));

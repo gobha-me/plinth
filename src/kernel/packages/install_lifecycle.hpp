@@ -83,6 +83,8 @@ struct PackageRecord {
   std::optional<std::string> frontend_entry; // ICD-0.6.1 §4.3
   nlohmann::json manifest_json;
   std::chrono::system_clock::time_point installed_at;
+  // Set only when install_package creates an extension.
+  bool fresh_install = false;
 };
 
 struct InstallFailure {
@@ -90,7 +92,8 @@ struct InstallFailure {
   std::string package_id; // empty if UPLOADING failed before INSERT
   std::string kind;       // e.g. "not-a-zip", "validation-errors"
   std::string message;
-  nlohmann::json report; // validation report / migration error / fs error
+  nlohmann::json report;      // validation report / migration error / fs error
+  bool fresh_install = false; // Set when a fresh installation committed.
 };
 
 struct TransitionFailure {
@@ -224,9 +227,11 @@ auto enable_package(std::string_view package_id, const InstallerContext& ctx)
 // deletes rules + group_rules + panels + capabilities; DROP SCHEMA
 // CASCADE (out of tx); fs::remove_all; Tx C deletes row.
 // `?confirm=true` → `confirmed=true`; false → `confirmation-required`
-// before any state change.
+// before any state change. `require_current` checks the target version under
+// the package-name lock before draining or deleting the extension.
 auto uninstall_package(std::string_view package_id, bool confirmed,
-                       const InstallerContext& ctx)
+                       const InstallerContext& ctx,
+                       bool require_current = false)
     -> std::expected<void, TransitionFailure>;
 
 // ACTIVE + strictly-newer version → atomic swap. Reuses

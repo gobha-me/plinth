@@ -36,8 +36,32 @@ func New(base string) (*Client, error) {
 		http: &http.Client{
 			Jar:     jar,
 			Timeout: 30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				// Keep headers from authenticated writes on the kernel origin.
+				if origin := via[0].Header.Get("Origin"); origin != "" && origin != requestOrigin(req.URL) {
+					return http.ErrUseLastResponse
+				}
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				return nil
+			},
 		},
 	}, nil
+}
+
+func requestOrigin(u *url.URL) string {
+	return u.Scheme + "://" + u.Host
+}
+
+func (c *Client) setCSRFHeaders(req *http.Request) {
+	req.Header.Set("Origin", requestOrigin(req.URL))
+	for _, cookie := range c.http.Jar.Cookies(req.URL) {
+		if cookie.Name == "plinth_csrf" {
+			req.Header.Set("X-Plinth-CSRF", cookie.Value)
+			return
+		}
+	}
 }
 
 // Login POSTs /api/auth/login and captures the session cookie. The raw
@@ -74,11 +98,12 @@ func (c *Client) Login(username, password string) error {
 	return fmt.Errorf("login: no plinth_session cookie in response")
 }
 
-// InstallResponseReadError carries the ID of a created package whose HTTP
-// response ended early after sending a complete JSON record.
+// InstallResponseReadError carries the ID and install outcome when an HTTP
+// 201 response ended early after sending a complete JSON record.
 type InstallResponseReadError struct {
-	PackageID string
-	err       error
+	PackageID    string
+	FreshInstall bool
+	err          error
 }
 
 func (e *InstallResponseReadError) Error() string { return e.err.Error() }
@@ -114,6 +139,7 @@ func (c *Client) InstallPackage(zipPath string) (map[string]any, error) {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", w.FormDataContentType())
+	c.setCSRFHeaders(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -123,6 +149,9 @@ func (c *Client) InstallPackage(zipPath string) (map[string]any, error) {
 	var parsed map[string]any
 	decodeErr := json.Unmarshal(bodyBytes, &parsed)
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		if decodeErr != nil {
+			parsed = nil
+		}
 		return parsed, fmt.Errorf("install: status=%d body=%s",
 			resp.StatusCode, string(bodyBytes))
 	}
@@ -131,7 +160,12 @@ func (c *Client) InstallPackage(zipPath string) (map[string]any, error) {
 	if readErr != nil {
 		err := fmt.Errorf("install: read response body: %w", readErr)
 		if resp.StatusCode == http.StatusCreated && decodeErr == nil && hasID {
-			return nil, &InstallResponseReadError{PackageID: id, err: err}
+			freshInstall, _ := parsed["fresh_install"].(bool)
+			return nil, &InstallResponseReadError{
+				PackageID:    id,
+				FreshInstall: freshInstall,
+				err:          err,
+			}
 		}
 		return nil, err
 	}
@@ -150,11 +184,25 @@ func (c *Client) InstallPackage(zipPath string) (map[string]any, error) {
 // UninstallPackage sends DELETE /api/packages/{id}?confirm=true. Non-2xx
 // returns an error with the response body included.
 func (c *Client) UninstallPackage(id string) error {
+	return c.uninstallPackage(id, false)
+}
+
+// UninstallCurrentPackage uninstalls a package only if its ID still refers
+// to the current version. Use it for cleanup of an explicitly fresh install.
+func (c *Client) UninstallCurrentPackage(id string) error {
+	return c.uninstallPackage(id, true)
+}
+
+func (c *Client) uninstallPackage(id string, requireCurrent bool) error {
 	req, err := http.NewRequest(http.MethodDelete,
-		c.Base+"/api/packages/"+id+"?confirm=true", nil)
+		c.Base+"/api/packages/"+url.PathEscape(id)+"?confirm=true", nil)
 	if err != nil {
 		return err
 	}
+	if requireCurrent {
+		req.Header.Set("X-Plinth-Require-Current-Package", "true")
+	}
+	c.setCSRFHeaders(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -292,6 +340,7 @@ func (c *Client) GrantRule(groupID, rule string) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	c.setCSRFHeaders(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
