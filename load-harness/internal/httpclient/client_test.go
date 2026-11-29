@@ -143,6 +143,9 @@ func TestInstallPackageMultipartAndStatuses(t *testing.T) {
 					return
 				}
 				defer r.MultipartForm.RemoveAll()
+				if files := r.MultipartForm.File; len(files) != 1 || len(files["package"]) != 1 {
+					t.Error("multipart request must contain exactly one file in the package field")
+				}
 				file, header, err := r.FormFile("package")
 				if err != nil {
 					t.Error(err)
@@ -170,6 +173,38 @@ func TestInstallPackageMultipartAndStatuses(t *testing.T) {
 				t.Fatalf("install status %d error=%v, want error=%t", status, err, wantError)
 			}
 		})
+	}
+}
+
+func TestInstallPackageRejectsInvalidSuccessResponse(t *testing.T) {
+	path := archiveFixture(t)
+	for _, status := range []int{http.StatusOK, http.StatusCreated} {
+		for _, tc := range []struct {
+			name      string
+			body      string
+			shortBody bool
+		}{
+			{name: "malformed-json", body: `{"id":`},
+			{name: "empty-body"},
+			{name: "array-instead-of-object", body: `[]`},
+			{name: "null-instead-of-object", body: `null`},
+			{name: "incomplete-http-body", body: `{"id":"fixture-id","state":"ACTIVE"}`, shortBody: true},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", status, tc.name), func(t *testing.T) {
+				client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if tc.shortBody {
+						// The bytes sent form valid JSON, but the HTTP body ends early.
+						w.Header().Set("Content-Length", fmt.Sprint(len(tc.body)+1))
+					}
+					w.WriteHeader(status)
+					io.WriteString(w, tc.body)
+				})
+				if result, err := client.InstallPackage(path); err == nil {
+					t.Fatalf("InstallPackage returned result=%#v and nil error for %s", result, tc.name)
+				}
+			})
+		}
 	}
 }
 
