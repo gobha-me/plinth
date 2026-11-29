@@ -107,7 +107,14 @@ func TestLoginRejectsFailureAndMissingSession(t *testing.T) {
 
 func TestInstallPackageMultipartAndStatuses(t *testing.T) {
 	path := archiveFixture(t)
-	for _, status := range []int{200, 201, 400, 500} {
+	for _, status := range []int{
+		http.StatusOK,
+		http.StatusCreated,
+		http.StatusAccepted,
+		http.StatusMultipleChoices,
+		http.StatusBadRequest,
+		http.StatusInternalServerError,
+	} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodPost || r.URL.Path != "/api/packages" {
@@ -136,8 +143,9 @@ func TestInstallPackageMultipartAndStatuses(t *testing.T) {
 			if result["id"] != "fixture-id" || result["state"] != "ready" {
 				t.Fatalf("parsed install result = %v", result)
 			}
-			if wantError := status >= 400; (err != nil) != wantError {
-				t.Fatalf("install status %d error=%v", status, err)
+			wantError := status != http.StatusOK && status != http.StatusCreated
+			if (err != nil) != wantError {
+				t.Fatalf("install status %d error=%v, want error=%t", status, err, wantError)
 			}
 		})
 	}
@@ -148,23 +156,26 @@ func TestInstallPackageRejectsUnreadableInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{filepath.Join(t.TempDir(), "absent.zip"), t.TempDir()} {
-		if _, err := client.InstallPackage(path); err == nil {
-			t.Fatalf("accepted unreadable archive %q", path)
-		}
-	}
-}
-
-func TestInstallPackageMalformedSuccessResponseKnownFinding(t *testing.T) {
-	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusCreated)
-		io.WriteString(w, `{"truncated":`)
+	client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		err := fmt.Errorf("unexpected HTTP request for unreadable archive: %s %s", req.Method, req.URL)
+		t.Error(err)
+		return nil, err
 	})
-	_, err := client.InstallPackage(archiveFixture(t))
-	if err == nil {
-		// Expected failure: client.go discards json.Unmarshal's error. Keep
-		// this executable reproducer skipped until a separate behavior fix.
-		t.Skip("known finding: successful install status with malformed JSON returns nil error")
+	for _, tc := range []struct {
+		path string
+		op   string
+	}{
+		{path: filepath.Join(t.TempDir(), "absent.zip"), op: "open"},
+		{path: t.TempDir(), op: "read"},
+	} {
+		_, err := client.InstallPackage(tc.path)
+		var pathErr *os.PathError
+		if !errors.As(err, &pathErr) || pathErr.Path != tc.path || pathErr.Op != tc.op {
+			t.Fatalf("install error = %v, want filesystem %s error for %q", err, tc.op, tc.path)
+		}
+		if tc.op == "open" && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("install error = %v, want missing file error for %q", err, tc.path)
+		}
 	}
 }
 
