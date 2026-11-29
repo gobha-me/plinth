@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-func TestStartupCleanupAfterShortSidecarInstallResponse(t *testing.T) {
+func TestPackageCleanupAfterStartupFailure(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -35,19 +35,108 @@ func TestStartupCleanupAfterShortSidecarInstallResponse(t *testing.T) {
 		}
 	}
 
+	type installResponse struct {
+		status int
+		body   string
+		short  bool
+	}
+	const (
+		freshDriver   = `{"id":"driver-id","state":"ACTIVE","fresh_install":true}`
+		upgradeDriver = `{"id":"driver-id","state":"ACTIVE","fresh_install":false}`
+		legacyDriver  = `{"id":"driver-id","state":"ACTIVE"}`
+		shortError    = "sidecar install: install: read response body: unexpected EOF"
+		statusError   = "sidecar install: install: status=500"
+	)
+	shortFreshSidecar := installResponse{
+		status: http.StatusCreated,
+		body:   `{"id":"sidecar-id","state":"ACTIVE","fresh_install":true}`,
+		short:  true,
+	}
+
 	for _, tc := range []struct {
-		name        string
-		keepDriver  bool
-		wantDeletes []string
+		name             string
+		driverBody       string
+		sidecar          installResponse
+		keepDriver       bool
+		sidecarConflict  bool
+		groupLookupFails bool
+		wantError        string
+		wantDeletes      []string
 	}{
 		{
-			name: "delete-sidecar-before-driver",
-			wantDeletes: []string{
-				"DELETE /api/packages/sidecar-id?confirm=true",
-				"DELETE /api/packages/driver-id?confirm=true",
-			},
+			name:        "delete-fresh-sidecar-before-fresh-driver",
+			driverBody:  freshDriver,
+			sidecar:     shortFreshSidecar,
+			wantError:   shortError,
+			wantDeletes: []string{"sidecar-id", "driver-id"},
 		},
-		{name: "keep-driver-and-sidecar", keepDriver: true},
+		{
+			name:       "keep-driver-and-sidecar",
+			driverBody: freshDriver,
+			sidecar:    shortFreshSidecar,
+			keepDriver: true,
+			wantError:  shortError,
+		},
+		{
+			name:        "preserve-upgraded-driver",
+			driverBody:  upgradeDriver,
+			sidecar:     shortFreshSidecar,
+			wantError:   shortError,
+			wantDeletes: []string{"sidecar-id"},
+		},
+		{
+			name:       "preserve-upgraded-sidecar-and-legacy-driver",
+			driverBody: legacyDriver,
+			sidecar: installResponse{
+				status: http.StatusCreated,
+				body:   `{"id":"sidecar-id","state":"ACTIVE","fresh_install":false}`,
+				short:  true,
+			},
+			wantError: shortError,
+		},
+		{
+			name:       "preserve-legacy-sidecar",
+			driverBody: freshDriver,
+			sidecar: installResponse{
+				status: http.StatusCreated,
+				body:   `{"id":"sidecar-id","state":"ACTIVE"}`,
+				short:  true,
+			},
+			wantError:   shortError,
+			wantDeletes: []string{"driver-id"},
+		},
+		{
+			name:       "unwind-committed-failure-and-continue-after-conflict",
+			driverBody: freshDriver,
+			sidecar: installResponse{
+				status: http.StatusInternalServerError,
+				body:   `{"id":"sidecar-id","state":"ACTIVE","failed_at_stage":"ACTIVE","fresh_install":true}`,
+			},
+			sidecarConflict: true,
+			wantError:       statusError,
+			wantDeletes:     []string{"sidecar-id", "driver-id"},
+		},
+		{
+			name:       "preserve-uncommitted-sidecar",
+			driverBody: freshDriver,
+			sidecar: installResponse{
+				status: http.StatusInternalServerError,
+				body:   `{"id":"sidecar-id","state":"INSTALL_FAILED","fresh_install":true}`,
+			},
+			wantError:   statusError,
+			wantDeletes: []string{"driver-id"},
+		},
+		{
+			name:       "unwind-both-fresh-installs-after-later-setup-failure",
+			driverBody: freshDriver,
+			sidecar: installResponse{
+				status: http.StatusCreated,
+				body:   `{"id":"sidecar-id","state":"ACTIVE","fresh_install":true}`,
+			},
+			groupLookupFails: true,
+			wantError:        "ws-fanout: groups list: status=503",
+			wantDeletes:      []string{"sidecar-id", "driver-id"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -74,20 +163,34 @@ func TestStartupCleanupAfterShortSidecarInstallResponse(t *testing.T) {
 					switch header.Filename {
 					case "driver.zip":
 						w.WriteHeader(http.StatusCreated)
-						io.WriteString(w, `{"id":"driver-id","state":"ACTIVE"}`)
+						io.WriteString(w, tc.driverBody)
 					case "sidecar.zip":
-						const body = `{"id":"sidecar-id","state":"ACTIVE"}`
-						// Send the committed ID in a complete record, then end the response early.
-						w.Header().Set("Content-Length", strconv.Itoa(len(body)+1))
-						w.WriteHeader(http.StatusCreated)
-						io.WriteString(w, body)
+						if tc.sidecar.short {
+							// Send a complete record, then end the response early.
+							w.Header().Set("Content-Length", strconv.Itoa(len(tc.sidecar.body)+1))
+						}
+						w.WriteHeader(tc.sidecar.status)
+						io.WriteString(w, tc.sidecar.body)
 					default:
 						t.Errorf("unexpected fixture upload %q", header.Filename)
 						w.WriteHeader(http.StatusBadRequest)
 					}
 				case "DELETE /api/packages/sidecar-id?confirm=true", "DELETE /api/packages/driver-id?confirm=true":
 					requests = append(requests, request)
+					if guard := r.Header.Get("X-Plinth-Require-Current-Package"); guard != "true" {
+						t.Errorf("%s current-package guard = %q, want true", request, guard)
+					}
+					if r.URL.Path == "/api/packages/sidecar-id" && tc.sidecarConflict {
+						w.WriteHeader(http.StatusConflict)
+						return
+					}
 					w.WriteHeader(http.StatusNoContent)
+				case "GET /api/groups":
+					requests = append(requests, request)
+					if !tc.groupLookupFails {
+						t.Errorf("unexpected request %s", request)
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
 				default:
 					t.Errorf("unexpected request %s", request)
 					w.WriteHeader(http.StatusNotFound)
@@ -104,14 +207,23 @@ func TestStartupCleanupAfterShortSidecarInstallResponse(t *testing.T) {
 			cmd.Env = []string{"PLINTH_TEST_LH0_SUBPROCESS=1"}
 			output, err := cmd.CombinedOutput()
 			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) || exitErr.ExitCode() <= 0 {
-				t.Fatalf("lh0 should exit with a startup failure: %v\n%s", err, output)
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Fatalf("lh0 should exit with startup failure code 2: %v\n%s", err, output)
 			}
-			if !strings.Contains(string(output), "sidecar install: install: read response body: unexpected EOF") {
-				t.Fatalf("lh0 should report the short sidecar response, got:\n%s", output)
+			if !strings.Contains(string(output), tc.wantError) {
+				t.Fatalf("lh0 should report %q, got:\n%s", tc.wantError, output)
+			}
+			if tc.sidecarConflict && !strings.Contains(string(output), "sidecar uninstall failed (non-fatal): uninstall: status=409") {
+				t.Errorf("lh0 should report the sidecar cleanup conflict, got:\n%s", output)
 			}
 
-			want := append([]string{"POST /api/auth/login", "POST /api/packages driver.zip", "POST /api/packages sidecar.zip"}, tc.wantDeletes...)
+			want := []string{"POST /api/auth/login", "POST /api/packages driver.zip", "POST /api/packages sidecar.zip"}
+			if tc.groupLookupFails {
+				want = append(want, "GET /api/groups")
+			}
+			for _, id := range tc.wantDeletes {
+				want = append(want, "DELETE /api/packages/"+id+"?confirm=true")
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if !slices.Equal(requests, want) {

@@ -181,11 +181,13 @@ func TestInstallPackageSuccessResponseValidation(t *testing.T) {
 	path := archiveFixture(t)
 	for _, status := range []int{http.StatusOK, http.StatusCreated} {
 		for _, tc := range []struct {
-			name          string
-			body          string
-			shortBody     bool
-			rejectCreated bool
-			wantResult    map[string]any
+			name            string
+			body            string
+			shortBody       bool
+			rejectCreated   bool
+			wantResult      map[string]any
+			wantReadErrorID string
+			wantFresh       bool
 		}{
 			{
 				name:       "record-with-surrounding-whitespace",
@@ -199,13 +201,53 @@ func TestInstallPackageSuccessResponseValidation(t *testing.T) {
 				rejectCreated: true,
 				wantResult:    map[string]any{"id": " \t"},
 			},
+			{
+				name:          "numeric-id",
+				body:          `{"id":17}`,
+				rejectCreated: true,
+				wantResult:    map[string]any{"id": float64(17)},
+			},
 			{name: "malformed-json", body: `{"id":`},
 			{name: "empty-body"},
 			{name: "array-instead-of-object", body: `[]`},
 			{name: "null-instead-of-object", body: `null`},
 			{name: "scalar-instead-of-object", body: `"fixture-id"`},
 			{name: "multiple-json-values", body: "{\"id\":\"fixture-id\"}\n{}"},
-			{name: "incomplete-http-body", body: `{"id":"fixture-id","state":"ACTIVE"}`, shortBody: true},
+			{
+				name:            "short-fresh-install-record",
+				body:            `{"id":"fixture-id","state":"ACTIVE","fresh_install":true}`,
+				shortBody:       true,
+				wantReadErrorID: "fixture-id",
+				wantFresh:       true,
+			},
+			{
+				name:            "short-upgrade-record",
+				body:            `{"id":"fixture-id","state":"ACTIVE","fresh_install":false}`,
+				shortBody:       true,
+				wantReadErrorID: "fixture-id",
+			},
+			{
+				name:            "short-legacy-record",
+				body:            `{"id":"fixture-id","state":"ACTIVE"}`,
+				shortBody:       true,
+				wantReadErrorID: "fixture-id",
+			},
+			{
+				name:            "short-record-with-string-ownership",
+				body:            `{"id":"fixture-id","state":"ACTIVE","fresh_install":"true"}`,
+				shortBody:       true,
+				wantReadErrorID: "fixture-id",
+			},
+			{
+				name:      "short-record-without-id",
+				body:      `{"state":"ACTIVE","fresh_install":true}`,
+				shortBody: true,
+			},
+			{
+				name:      "short-unfinished-record",
+				body:      `{"id":"fixture-id","fresh_install":true`,
+				shortBody: true,
+			},
 		} {
 			t.Run(fmt.Sprintf("%d/%s", status, tc.name), func(t *testing.T) {
 				client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -234,13 +276,13 @@ func TestInstallPackageSuccessResponseValidation(t *testing.T) {
 					t.Fatalf("InstallPackage() error = %v, want wrapped unexpected EOF", err)
 				}
 				var readErr *InstallResponseReadError
-				hasCleanupID := errors.As(err, &readErr)
-				if status == http.StatusCreated {
-					if !hasCleanupID || readErr.PackageID != "fixture-id" {
-						t.Fatalf("InstallPackage() read error = %#v, want package ID fixture-id", readErr)
+				hasInstallRecord := errors.As(err, &readErr)
+				if status == http.StatusCreated && tc.wantReadErrorID != "" {
+					if !hasInstallRecord || readErr.PackageID != tc.wantReadErrorID || readErr.FreshInstall != tc.wantFresh {
+						t.Fatalf("InstallPackage() read error = %#v, want package ID %q and fresh_install=%t", readErr, tc.wantReadErrorID, tc.wantFresh)
 					}
-				} else if hasCleanupID {
-					t.Fatalf("InstallPackage() read error supplies cleanup ID %q for HTTP %d", readErr.PackageID, status)
+				} else if hasInstallRecord {
+					t.Fatalf("InstallPackage() read error unexpectedly supplies a record for HTTP %d: %#v", status, readErr)
 				}
 			})
 		}
@@ -251,15 +293,15 @@ func TestInstallPackagePreservesCommittedFailure(t *testing.T) {
 	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
-		io.WriteString(w, `{"id":"fixture-id","state":"ACTIVE","failed_at_stage":"ACTIVE"}`)
+		io.WriteString(w, `{"id":"fixture-id","state":"ACTIVE","failed_at_stage":"ACTIVE","fresh_install":true}`)
 	})
 
 	result, err := client.InstallPackage(archiveFixture(t))
 	if err == nil || !strings.Contains(err.Error(), "status=500") {
 		t.Fatalf("InstallPackage() error = %v, want HTTP 500", err)
 	}
-	if result["id"] != "fixture-id" || result["state"] != "ACTIVE" {
-		t.Fatalf("InstallPackage() result = %#v, want the committed package ID and ACTIVE state", result)
+	if result["id"] != "fixture-id" || result["state"] != "ACTIVE" || result["fresh_install"] != true {
+		t.Fatalf("InstallPackage() result = %#v, want the committed package ID, ACTIVE state, and fresh ownership", result)
 	}
 }
 
@@ -424,10 +466,10 @@ func TestAuditCountEncodesActionAndRejectsMalformedJSON(t *testing.T) {
 
 func TestUninstallAndGrantRuleStatusBoundaries(t *testing.T) {
 	for _, status := range []int{200, 204, 299, 300, 400, 409, 500} {
-		for _, method := range []string{"uninstall", "grant"} {
+		for _, method := range []string{"uninstall", "uninstall-current", "grant"} {
 			t.Run(fmt.Sprintf("%s/%d", method, status), func(t *testing.T) {
 				client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-					if method == "uninstall" {
+					if method != "grant" {
 						if r.Method != http.MethodDelete || r.URL.Path != "/api/packages/fixture-id" || r.URL.RawQuery != "confirm=true" {
 							t.Errorf("uninstall request = %s %s", r.Method, r.URL)
 						}
@@ -445,9 +487,12 @@ func TestUninstallAndGrantRuleStatusBoundaries(t *testing.T) {
 				})
 				var err error
 				wantError := status >= 300
-				if method == "uninstall" {
+				switch method {
+				case "uninstall":
 					err = client.UninstallPackage("fixture-id")
-				} else {
+				case "uninstall-current":
+					err = client.UninstallCurrentPackage("fixture-id")
+				default:
 					err = client.GrantRule("fixture-id", "fixture.雪\"")
 					wantError = wantError && status != 409
 				}
@@ -456,6 +501,123 @@ func TestUninstallAndGrantRuleStatusBoundaries(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestAuthenticatedWritesSendCSRFHeaders(t *testing.T) {
+	archive := archiveFixture(t)
+	for _, tc := range []struct {
+		name           string
+		request        string
+		requireCurrent string
+		call           func(*Client) error
+	}{
+		{
+			name:    "install",
+			request: "POST /api/packages",
+			call: func(c *Client) error {
+				_, err := c.InstallPackage(archive)
+				return err
+			},
+		},
+		{
+			name:    "grant",
+			request: "POST /api/groups/fixture-group/rules",
+			call:    func(c *Client) error { return c.GrantRule("fixture-group", "fixture.rule") },
+		},
+		{
+			name:    "uninstall",
+			request: "DELETE /api/packages/fixture%2Fid%3F%23%25?confirm=true",
+			call:    func(c *Client) error { return c.UninstallPackage("fixture/id?#%") },
+		},
+		{
+			name:           "uninstall-current",
+			request:        "DELETE /api/packages/fixture%2Fid%3F%23%25?confirm=true",
+			requireCurrent: "true",
+			call:           func(c *Client) error { return c.UninstallCurrentPackage("fixture/id?#%") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				request := r.Method + " " + r.URL.RequestURI()
+				if request == "POST /api/auth/login" {
+					http.SetCookie(w, &http.Cookie{Name: "plinth_session", Value: "fixture-session", Path: "/"})
+					http.SetCookie(w, &http.Cookie{Name: "plinth_csrf", Value: "fixture-csrf", Path: "/api"})
+					return
+				}
+				if request != tc.request {
+					t.Errorf("request = %q, want %q", request, tc.request)
+				}
+				if got, want := r.Header.Get("Origin"), "http://"+r.Host; got != want {
+					t.Errorf("Origin = %q, want %q", got, want)
+				}
+				cookie, err := r.Cookie("plinth_csrf")
+				if err != nil || cookie.Value != "fixture-csrf" || r.Header.Get("X-Plinth-CSRF") != cookie.Value {
+					t.Error("write must send the CSRF cookie and its matching header")
+				}
+				if got := r.Header.Get("X-Plinth-Require-Current-Package"); got != tc.requireCurrent {
+					t.Errorf("current-package guard header = %q, want %q", got, tc.requireCurrent)
+				}
+				if tc.name == "install" {
+					w.WriteHeader(http.StatusCreated)
+					io.WriteString(w, `{"id":"fixture-id","fresh_install":true}`)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
+			if err := client.Login("fixture", "fictional"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.call(client); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestAuthenticatedWriteRedirectStaysOnKernelOrigin(t *testing.T) {
+	for _, sameOrigin := range []bool{true, false} {
+		t.Run(fmt.Sprintf("same-origin=%t", sameOrigin), func(t *testing.T) {
+			otherOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("redirect reached another origin: %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusTeapot)
+			}))
+			defer otherOrigin.Close()
+			client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/auth/login":
+					http.SetCookie(w, &http.Cookie{Name: "plinth_session", Value: "fixture-session", Path: "/"})
+					http.SetCookie(w, &http.Cookie{Name: "plinth_csrf", Value: "fixture-csrf", Path: "/"})
+				case "/api/packages":
+					location := "/redirected"
+					if !sameOrigin {
+						location = otherOrigin.URL + location
+					}
+					w.Header().Set("Location", location)
+					w.WriteHeader(http.StatusTemporaryRedirect)
+				case "/redirected":
+					if r.Method != http.MethodPost || r.Header.Get("X-Plinth-CSRF") != "fixture-csrf" {
+						t.Error("same-origin redirect must retain the authenticated POST")
+					}
+					w.WriteHeader(http.StatusCreated)
+					io.WriteString(w, `{"id":"redirected-id","fresh_install":true}`)
+				default:
+					t.Errorf("unexpected route %s", r.URL)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			if err := client.Login("fixture", "fictional"); err != nil {
+				t.Fatal(err)
+			}
+			result, err := client.InstallPackage(archiveFixture(t))
+			if sameOrigin {
+				if err != nil || result["id"] != "redirected-id" {
+					t.Fatalf("same-origin install = (%#v, %v), want redirected-id", result, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "status=307") {
+				t.Fatalf("cross-origin install error = %v, want HTTP 307", err)
+			}
+		})
 	}
 }
 

@@ -138,7 +138,10 @@ auto install_v1_via_http(plinth::http_test::HttpTestFixture& fx,
   REQUIRE(static_cast<int>(resp->getStatusCode()) == 201);
   REQUIRE(body["state"].asString() == "ACTIVE");
   REQUIRE(body["version"].asString() == "1.2.3");
+  REQUIRE(body["fresh_install"].isBool());
+  CHECK(body["fresh_install"].asBool());
   auto id = body["id"].asString();
+  REQUIRE_FALSE(id.empty());
   wait_rbac_test_settled(id);
   return id;
 }
@@ -166,6 +169,11 @@ TEST_CASE("X.05: upgrade with new migrations appends rows + applies SQL",
   REQUIRE(static_cast<int>(resp->getStatusCode()) == 201);
   REQUIRE(body["state"].asString() == "ACTIVE");
   REQUIRE(body["version"].asString() == "1.3.0");
+  REQUIRE(body["fresh_install"].isBool());
+  CHECK_FALSE(body["fresh_install"].asBool());
+  const auto v2_id = body["id"].asString();
+  CHECK_FALSE(v2_id.empty());
+  CHECK(v2_id != v1_id);
 
   AssertPg pg;
   // plinth.migrations: both 001_init.sql + 002_add_notes_comments.sql
@@ -213,6 +221,52 @@ TEST_CASE("X.05: upgrade with new migrations appends rows + applies SQL",
                     "'") == "SUPERSEDED");
 }
 
+TEST_CASE("conditional HTTP uninstall preserves the current package version",
+          "[integration][packages][http][ws][lifecycle]") {
+  if (!plinth::ws_test::pg_available()) {
+    SKIP("PG not available");
+  }
+
+  plinth::http_test::HttpTestFixture fx;
+  const auto token = fx.seed_admin("conditional_uninstall_admin");
+  const auto v1_id = install_v1_via_http(fx, token);
+  const auto v2_zip = read_fixture_zip("upgrade-v2");
+  REQUIRE_FALSE(v2_zip.empty());
+  const auto upgraded = fx.dispatch(fx.build_post(v2_zip, token));
+  REQUIRE(upgraded->getStatusCode() == drogon::k201Created);
+  const auto v2_id = parse_json_body(upgraded)["id"].asString();
+  REQUIRE_FALSE(v2_id.empty());
+  REQUIRE(v2_id != v1_id);
+  plinth::ws_test::settle_fixture_work();
+
+  auto stale_delete = fx.build_delete(v1_id, true, token);
+  stale_delete->addHeader("x-plinth-require-current-package", "true");
+  const auto rejected = fx.dispatch(stale_delete);
+  REQUIRE(rejected->getStatusCode() == drogon::k409Conflict);
+  CHECK(parse_json_body(rejected)["error"]["code"].asString() ==
+        "invalid-state-transition");
+
+  AssertPg pg;
+  CHECK(pg.scalar("SELECT state FROM plinth.packages WHERE id='" + v1_id +
+                  "'") == "SUPERSEDED");
+  CHECK(pg.scalar("SELECT state FROM plinth.packages WHERE id='" + v2_id +
+                  "'") == "ACTIVE");
+  const auto extension_dir =
+      plinth::ws_test::packages_data_dir() / "data" / "extensions" / "notes";
+  std::error_code ec;
+  const auto active = fs::read_symlink(extension_dir / "active", ec);
+  REQUIRE_FALSE(ec);
+  CHECK(active.filename().string() == "1.3.0");
+
+  auto current_delete = fx.build_delete(v2_id, true, token);
+  current_delete->addHeader("x-plinth-require-current-package", "true");
+  const auto removed = fx.dispatch(current_delete);
+  REQUIRE(removed->getStatusCode() == drogon::k204NoContent);
+  CHECK(pg.scalar("SELECT COUNT(*) FROM plinth.packages WHERE id='" + v2_id +
+                  "'") == "0");
+  CHECK_FALSE(fs::exists(extension_dir));
+}
+
 // ── X.06: upgrade migration failure → INSTALL_FAILED + old untouched ──
 
 TEST_CASE(
@@ -247,6 +301,7 @@ TEST_CASE(
   REQUIRE(body["state"].asString() == "INSTALL_FAILED");
   REQUIRE(body["failed_at_stage"].asString() == "UPLOADING");
   REQUIRE(body["kind"].asString() == "upgrade-migration-failed");
+  CHECK_FALSE(body.isMember("fresh_install"));
 
   AssertPg pg;
   // Old row untouched — still ACTIVE at 1.2.3.
