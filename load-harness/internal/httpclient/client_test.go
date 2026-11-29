@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -176,18 +177,22 @@ func TestInstallPackageMultipartAndStatuses(t *testing.T) {
 	}
 }
 
-func TestInstallPackageRejectsInvalidSuccessResponse(t *testing.T) {
+func TestInstallPackageSuccessResponseValidation(t *testing.T) {
 	path := archiveFixture(t)
 	for _, status := range []int{http.StatusOK, http.StatusCreated} {
 		for _, tc := range []struct {
-			name      string
-			body      string
-			shortBody bool
+			name       string
+			body       string
+			shortBody  bool
+			wantResult map[string]any
 		}{
+			{name: "empty-object", body: " \n{}\t", wantResult: map[string]any{}},
 			{name: "malformed-json", body: `{"id":`},
 			{name: "empty-body"},
 			{name: "array-instead-of-object", body: `[]`},
 			{name: "null-instead-of-object", body: `null`},
+			{name: "scalar-instead-of-object", body: `"fixture-id"`},
+			{name: "multiple-json-values", body: "{\"id\":\"fixture-id\"}\n{}"},
 			{name: "incomplete-http-body", body: `{"id":"fixture-id","state":"ACTIVE"}`, shortBody: true},
 		} {
 			t.Run(fmt.Sprintf("%d/%s", status, tc.name), func(t *testing.T) {
@@ -200,11 +205,74 @@ func TestInstallPackageRejectsInvalidSuccessResponse(t *testing.T) {
 					w.WriteHeader(status)
 					io.WriteString(w, tc.body)
 				})
-				if result, err := client.InstallPackage(path); err == nil {
-					t.Fatalf("InstallPackage returned result=%#v and nil error for %s", result, tc.name)
+				result, err := client.InstallPackage(path)
+				if tc.wantResult != nil {
+					if err != nil || !reflect.DeepEqual(result, tc.wantResult) {
+						t.Fatalf("InstallPackage() = (%#v, %v), want (%#v, nil)", result, err, tc.wantResult)
+					}
+					return
+				}
+				if result != nil || err == nil {
+					t.Fatalf("InstallPackage() = (%#v, %v), want (nil, error)", result, err)
+				}
+				if tc.shortBody && !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("InstallPackage() error = %v, want wrapped unexpected EOF", err)
 				}
 			})
 		}
+	}
+}
+
+func TestInstallPackageResponseReadErrors(t *testing.T) {
+	path := archiveFixture(t)
+	readErr := errors.New("fixture response read failure")
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		wantStatus string
+		wantResult map[string]any
+	}{
+		{name: "success-status-with-partial-json", status: http.StatusOK, body: `{"id":`},
+		{
+			name:       "http-error-with-complete-json",
+			status:     http.StatusConflict,
+			body:       `{"kind":"VERSION_NOT_NEWER"}`,
+			wantStatus: "status=409",
+			wantResult: map[string]any{"kind": "VERSION_NOT_NEWER"},
+		},
+		{
+			name:       "http-error-with-partial-json",
+			status:     http.StatusBadGateway,
+			body:       `{"message":`,
+			wantStatus: "status=502",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := New("http://fixture.invalid")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := &trackedBody{Reader: io.MultiReader(strings.NewReader(tc.body), iotest.ErrReader(readErr))}
+			client.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Body: body}, nil
+			})
+
+			result, err := client.InstallPackage(path)
+			if !body.closed {
+				t.Error("response body was not closed before returning")
+			}
+			if !reflect.DeepEqual(result, tc.wantResult) {
+				t.Errorf("InstallPackage() result = %#v, want %#v", result, tc.wantResult)
+			}
+			if tc.wantStatus != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantStatus) || !strings.Contains(err.Error(), tc.body) {
+					t.Errorf("InstallPackage() error = %v, want %s and body %q", err, tc.wantStatus, tc.body)
+				}
+			} else if !errors.Is(err, readErr) {
+				t.Errorf("InstallPackage() error = %v, want wrapped %v", err, readErr)
+			}
+		})
 	}
 }
 
