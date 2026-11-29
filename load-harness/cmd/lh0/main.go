@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -62,10 +63,14 @@ var wsFanoutAuditActions = []string{
 }
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	var (
-		kernel       = flag.String("kernel", "http://localhost:8080", "base URL of plinth kernel")
-		username     = flag.String("username", "", "admin username for login")
-		password     = flag.String("password", "", "admin password for login")
+		kernel        = flag.String("kernel", "http://localhost:8080", "base URL of plinth kernel")
+		username      = flag.String("username", "", "admin username for login")
+		password      = flag.String("password", "", "admin password for login")
 		tierName      = flag.String("tier", "easy", "load profile: easy|medium|async|storm|ws-fanout")
 		concurrency   = flag.Int("concurrency", 0, "override tier concurrency / producer count (0 = use profile default)")
 		depth         = flag.Int("depth", 0, "override tier depth (0 = use profile default)")
@@ -178,20 +183,21 @@ func main() {
 	}
 	fmt.Printf("login ok, session cookie captured\n")
 
-	// Optional driver install.
-	var installedID string
-	if *driverZip != "" {
-		res, err := admin.InstallPackage(*driverZip)
-		if err != nil {
-			log.Fatalf("install: %v (response=%v)", err, res)
-		}
-		if id, ok := res["id"].(string); ok {
-			installedID = id
-			fmt.Printf("installed driver id=%s state=%v\n", id, res["state"])
-		}
-	}
+	// Register cleanup before either install so startup can unwind a package
+	// even if reading its HTTP 201 response fails.
+	var installedID, sidecarID string
 	defer func() {
-		if installedID != "" && !*keepDriver {
+		if *keepDriver {
+			return
+		}
+		if sidecarID != "" {
+			if err := admin.UninstallPackage(sidecarID); err != nil {
+				log.Printf("sidecar uninstall failed (non-fatal): %v", err)
+			} else {
+				fmt.Printf("uninstalled sidecar id=%s\n", sidecarID)
+			}
+		}
+		if installedID != "" {
 			if err := admin.UninstallPackage(installedID); err != nil {
 				log.Printf("uninstall failed (non-fatal): %v", err)
 			} else {
@@ -200,31 +206,31 @@ func main() {
 		}
 	}()
 
-	// ws-fanout tier: second package install (lh2sidecar). Separate
-	// installedID variable so the deferred uninstall cleans both up
-	// independently — a failed sidecar install still tears down
-	// lh1storm, and vice versa.
-	var sidecarID string
-	if profile.Name == "ws-fanout" && profile.JsSubscribers > 0 {
-		res, err := admin.InstallPackage(*sidecarZip)
+	// Optional driver install.
+	if *driverZip != "" {
+		res, err := admin.InstallPackage(*driverZip)
+		installedID = installCleanupID(res, err)
 		if err != nil {
-			log.Fatalf("sidecar install: %v (response=%v)", err, res)
+			log.Printf("install: %v (response=%v)", err, res)
+			return 1
 		}
-		if id, ok := res["id"].(string); ok {
-			sidecarID = id
-			fmt.Printf("installed sidecar id=%s state=%v\n",
-				id, res["state"])
+		if installedID != "" {
+			fmt.Printf("installed driver id=%s state=%v\n", installedID, res["state"])
 		}
 	}
-	defer func() {
-		if sidecarID != "" && !*keepDriver {
-			if err := admin.UninstallPackage(sidecarID); err != nil {
-				log.Printf("sidecar uninstall failed (non-fatal): %v", err)
-			} else {
-				fmt.Printf("uninstalled sidecar id=%s\n", sidecarID)
-			}
+
+	// ws-fanout tier: second package install (lh2sidecar).
+	if profile.Name == "ws-fanout" && profile.JsSubscribers > 0 {
+		res, err := admin.InstallPackage(*sidecarZip)
+		sidecarID = installCleanupID(res, err)
+		if err != nil {
+			log.Printf("sidecar install: %v (response=%v)", err, res)
+			return 1
 		}
-	}()
+		if sidecarID != "" {
+			fmt.Printf("installed sidecar id=%s state=%v\n", sidecarID, res["state"])
+		}
+	}
 
 	// Storm tier: grant lh1storm.burst to the admin group. Install
 	// registers the rule (ICD-0.4.6); it must be granted before
@@ -239,14 +245,17 @@ func main() {
 	// CHANGELOG entry.
 	if profile.Name == "storm" {
 		if installedID == "" {
-			log.Fatalf("storm tier requires --driver-zip=fixtures/lh1storm.zip")
+			log.Printf("storm tier requires --driver-zip=fixtures/lh1storm.zip")
+			return 1
 		}
 		adminGroupID, err := admin.FindGroupByName("admin")
 		if err != nil {
-			log.Fatalf("storm: %v", err)
+			log.Printf("storm: %v", err)
+			return 1
 		}
 		if err := admin.GrantRule(adminGroupID, "lh1storm.burst"); err != nil {
-			log.Fatalf("storm: grant lh1storm.burst: %v", err)
+			log.Printf("storm: grant lh1storm.burst: %v", err)
+			return 1
 		}
 		fmt.Printf("granted lh1storm.burst → admin group\n")
 	}
@@ -258,7 +267,8 @@ func main() {
 	if profile.Name == "ws-fanout" {
 		adminGroupID, err := admin.FindGroupByName("admin")
 		if err != nil {
-			log.Fatalf("ws-fanout: %v", err)
+			log.Printf("ws-fanout: %v", err)
+			return 1
 		}
 		for _, rule := range wsFanoutRules {
 			if profile.JsSubscribers == 0 &&
@@ -267,7 +277,8 @@ func main() {
 				continue
 			}
 			if err := admin.GrantRule(adminGroupID, rule); err != nil {
-				log.Fatalf("ws-fanout: grant %s: %v", rule, err)
+				log.Printf("ws-fanout: grant %s: %v", rule, err)
+				return 1
 			}
 		}
 		fmt.Printf("granted ws-fanout rules → admin group (%d)\n",
@@ -304,12 +315,26 @@ func main() {
 	var subCtx context.Context
 	var subCancel context.CancelFunc
 	var subWG sync.WaitGroup
+	var wsSubs []*wssub.Subscriber
+	// Normal teardown stops subscribers before reporting results. On setup
+	// failure, the deferred call stops any that started before package cleanup.
+	stopSubscribers := sync.OnceFunc(func() {
+		if subCancel != nil {
+			subCancel()
+		}
+		for _, s := range wsSubs {
+			_ = s.Close()
+		}
+		subWG.Wait()
+	})
+	defer stopSubscribers()
 	if profile.Name == "storm" {
 		subCtx, subCancel = context.WithCancel(context.Background())
 		for i := 0; i < profile.Subscribers; i++ {
 			sub, err := pglisten.New(i, stormDSN, subRec)
 			if err != nil {
-				log.Fatalf("pglisten sub %d: %v", i, err)
+				log.Printf("pglisten sub %d: %v", i, err)
+				return 1
 			}
 			subWG.Add(1)
 			go func(s *pglisten.Subscriber) {
@@ -328,21 +353,23 @@ func main() {
 	// Each subscriber owns its own session — admin's one session
 	// would fight the ConnectionRegistry same-identity displacement
 	// (ICD-LH-0 convention the worker fleet already follows).
-	var wsSubs []*wssub.Subscriber
 	if profile.Name == "ws-fanout" {
 		subCtx, subCancel = context.WithCancel(context.Background())
 		for i := 0; i < profile.Subscribers; i++ {
 			wc, err := httpclient.New(*kernel)
 			if err != nil {
-				log.Fatalf("ws-fanout sub %d httpclient: %v", i, err)
+				log.Printf("ws-fanout sub %d httpclient: %v", i, err)
+				return 1
 			}
 			if err := wc.Login(*username, *password); err != nil {
-				log.Fatalf("ws-fanout sub %d login: %v", i, err)
+				log.Printf("ws-fanout sub %d login: %v", i, err)
+				return 1
 			}
 			sub, err := wssub.Dial(i, *kernel, wc.SessionTok,
 				wsFanoutChannel, 5*time.Second, subRec)
 			if err != nil {
-				log.Fatalf("wssub sub %d: %v", i, err)
+				log.Printf("wssub sub %d: %v", i, err)
+				return 1
 			}
 			wsSubs = append(wsSubs, sub)
 			subWG.Add(1)
@@ -364,7 +391,8 @@ func main() {
 		if profile.JsSubscribers > 0 {
 			if err := installSidecar(*kernel, admin.SessionTok,
 				wsFanoutChannel); err != nil {
-				log.Fatalf("sidecar install_subscription: %v", err)
+				log.Printf("sidecar install_subscription: %v", err)
+				return 1
 			}
 			fmt.Printf("sidecar subscribed to %s\n", wsFanoutChannel)
 		}
@@ -378,10 +406,12 @@ func main() {
 	for i := 0; i < profile.Concurrency; i++ {
 		wc, err := httpclient.New(*kernel)
 		if err != nil {
-			log.Fatalf("worker %d httpclient: %v", i, err)
+			log.Printf("worker %d httpclient: %v", i, err)
+			return 1
 		}
 		if err := wc.Login(*username, *password); err != nil {
-			log.Fatalf("worker %d login: %v", i, err)
+			log.Printf("worker %d login: %v", i, err)
+			return 1
 		}
 		workerTokens[i] = wc.SessionTok
 	}
@@ -431,8 +461,7 @@ func main() {
 	var auditCounts map[string]int
 	if profile.Name == "storm" {
 		time.Sleep(1 * time.Second)
-		subCancel()
-		subWG.Wait()
+		stopSubscribers()
 	}
 	if profile.Name == "ws-fanout" {
 		time.Sleep(1 * time.Second)
@@ -447,11 +476,7 @@ func main() {
 				log.Printf("sidecar read_counters failed (non-fatal): %v", err)
 			}
 		}
-		subCancel()
-		for _, s := range wsSubs {
-			_ = s.Close()
-		}
-		subWG.Wait()
+		stopSubscribers()
 
 		// Audit count sampling per ICD-LH-2 §8. Use runStartTs as the
 		// lower bound; kernel.admin grants the read via /api/audit.
@@ -498,15 +523,24 @@ func main() {
 		}
 	}
 
-	if exitCode != 0 {
-		os.Exit(exitCode)
+	return exitCode
+}
+
+func installCleanupID(result map[string]any, err error) string {
+	if err == nil {
+		id, _ := result["id"].(string)
+		return id
 	}
+	var readErr *httpclient.InstallResponseReadError
+	if errors.As(err, &readErr) {
+		return readErr.PackageID
+	}
+	return ""
 }
 
 // stormExitCode implements ICD-LH-1 §6.3: 0 = clean (zero worker
 // errors, zero parse errors, avg observed/emitted ≥ 0.99); 1 = worker
-// or subscriber errors observed. (Setup failures exit 2 earlier via
-// log.Fatalf before reaching this function.)
+// or subscriber errors observed.
 func stormExitCode(rec *observe.Recorder, subRec *observe.SubscriberRecorder,
 	emitted, subCount int) int {
 	callSummary := rec.Summary()
@@ -786,9 +820,7 @@ func printAuditCounts(counts map[string]int) {
 
 // wsFanoutExitCode implements ICD-LH-2 §6.3: exit 0 iff no
 // worker/subscriber/parse errors, every realtime.* audit count is
-// zero, both observed/emitted ratios clear 0.99. Exit 1 on any
-// violation; exit 2 is reserved for setup failures (covered earlier
-// via log.Fatalf).
+// zero, both observed/emitted ratios clear 0.99. Exit 1 on any violation.
 func wsFanoutExitCode(rec *observe.Recorder,
 	subRec *observe.SubscriberRecorder,
 	sidecar sidecarCounters,

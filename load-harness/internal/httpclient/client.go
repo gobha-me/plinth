@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -73,8 +74,20 @@ func (c *Client) Login(username, password string) error {
 	return fmt.Errorf("login: no plinth_session cookie in response")
 }
 
-// InstallPackage POSTs a .zip as multipart/form-data field `package`.
-// Returns the parsed JSON response (expected to include `id`, `state`).
+// InstallResponseReadError carries the ID of a created package whose HTTP
+// response ended early after sending a complete JSON record.
+type InstallResponseReadError struct {
+	PackageID string
+	err       error
+}
+
+func (e *InstallResponseReadError) Error() string { return e.err.Error() }
+
+func (e *InstallResponseReadError) Unwrap() error { return e.err }
+
+// InstallPackage POSTs a .zip as multipart/form-data field `package` and
+// returns the parsed JSON response. HTTP 201 requires a package ID.
+// An InstallResponseReadError exposes the ID for cleanup when available.
 func (c *Client) InstallPackage(zipPath string) (map[string]any, error) {
 	f, err := os.Open(zipPath)
 	if err != nil {
@@ -113,14 +126,23 @@ func (c *Client) InstallPackage(zipPath string) (map[string]any, error) {
 		return parsed, fmt.Errorf("install: status=%d body=%s",
 			resp.StatusCode, string(bodyBytes))
 	}
+	id, _ := parsed["id"].(string)
+	hasID := strings.TrimSpace(id) != ""
 	if readErr != nil {
-		return nil, fmt.Errorf("install: read response body: %w", readErr)
+		err := fmt.Errorf("install: read response body: %w", readErr)
+		if resp.StatusCode == http.StatusCreated && decodeErr == nil && hasID {
+			return nil, &InstallResponseReadError{PackageID: id, err: err}
+		}
+		return nil, err
 	}
 	if decodeErr != nil {
 		return nil, fmt.Errorf("install: decode response body: %w", decodeErr)
 	}
 	if parsed == nil {
 		return nil, fmt.Errorf("install: expected a JSON object in response body")
+	}
+	if resp.StatusCode == http.StatusCreated && !hasID {
+		return nil, fmt.Errorf("install: HTTP 201 response has no package ID")
 	}
 	return parsed, nil
 }
@@ -163,12 +185,12 @@ func (c *Client) ListPackages() ([]map[string]any, error) {
 			resp.StatusCode, string(bodyBytes))
 	}
 	var out struct {
-		Packages []map[string]any `json:"packages"`
+		Items []map[string]any `json:"items"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
-	return out.Packages, nil
+	return out.Items, nil
 }
 
 // ListGroups fetches /api/groups and returns the parsed body. Response
