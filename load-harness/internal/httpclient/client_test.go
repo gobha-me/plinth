@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -66,37 +67,53 @@ func TestLoginAndIndependentCookieJars(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	for _, name := range []string{"alice", "bob"} {
+	names := []string{"alice", "bob"}
+	clients := make(map[string]*Client, len(names))
+	base := mustURL(t, server.URL)
+	for _, name := range names {
 		client, err := New(server.URL)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(client.http.Jar.Cookies(mustURL(t, server.URL))) != 0 || client.SessionTok != "" {
-			t.Fatal("new client inherited authentication")
+		if len(client.http.Jar.Cookies(base)) != 0 || client.SessionTok != "" {
+			t.Fatalf("new client for %s inherited authentication", name)
 		}
 		if err := client.Login(name, "fictional \"pass\" & 雪"); err != nil {
-			t.Fatal(err)
+			t.Fatalf("login for %s: %v", name, err)
 		}
+		clients[name] = client
+	}
+
+	for _, name := range names {
+		client := clients[name]
 		if client.SessionTok != "fixture-"+name {
-			t.Fatalf("session token = %q", client.SessionTok)
+			t.Fatalf("session token for %s = %q", name, client.SessionTok)
 		}
 		packages, err := client.ListPackages()
 		if err != nil || len(packages) != 1 || packages[0]["id"] != "fixture-"+name {
-			t.Fatalf("cookie round-trip packages=%v error=%v", packages, err)
+			t.Fatalf("cookie round-trip for %s: packages=%v error=%v", name, packages, err)
 		}
 	}
 }
 
 func TestLoginRejectsFailureAndMissingSession(t *testing.T) {
-	for _, status := range []int{http.StatusUnauthorized, http.StatusOK} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		cookie string
+		errMsg string
+	}{
+		{"unauthorized-with-session", http.StatusUnauthorized, "plinth_session", "status=401"},
+		{"ok-without-session", http.StatusOK, "other", "no plinth_session cookie"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
-				http.SetCookie(w, &http.Cookie{Name: "other", Value: "fixture", Path: "/"})
-				w.WriteHeader(status)
+				http.SetCookie(w, &http.Cookie{Name: tc.cookie, Value: "fixture", Path: "/"})
+				w.WriteHeader(tc.status)
 				io.WriteString(w, "fictional login failure")
 			})
-			if err := client.Login("fixture", "fictional"); err == nil {
-				t.Fatal("login succeeded without an accepted session cookie")
+			if err := client.Login("fixture", "fictional"); err == nil || !strings.Contains(err.Error(), tc.errMsg) {
+				t.Fatalf("login error = %v, want it to contain %q", err, tc.errMsg)
 			}
 			if client.SessionTok != "" {
 				t.Fatalf("failed login set session %q", client.SessionTok)
@@ -117,7 +134,7 @@ func TestInstallPackageMultipartAndStatuses(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPost || r.URL.Path != "/api/packages" {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/packages" || r.URL.RawQuery != "" {
 					t.Errorf("install request = %s %s", r.Method, r.URL)
 				}
 				if err := r.ParseMultipartForm(1024); err != nil {
@@ -132,9 +149,14 @@ func TestInstallPackageMultipartAndStatuses(t *testing.T) {
 					return
 				}
 				defer file.Close()
+				// The multipart parser strips directory components from header.Filename.
+				_, params, err := mime.ParseMediaType(header.Header.Get("Content-Disposition"))
+				if err != nil || params["filename"] != "fixture.zip" {
+					t.Errorf("multipart filename parameter = %q, want fixture.zip, error=%v", params["filename"], err)
+				}
 				content, err := io.ReadAll(file)
-				if err != nil || string(content) != "fake ZIP\x00bytes" || header.Filename != "fixture.zip" {
-					t.Errorf("multipart file=%q bytes=%q error=%v", header.Filename, content, err)
+				if err != nil || string(content) != "fake ZIP\x00bytes" {
+					t.Errorf("multipart bytes=%q error=%v", content, err)
 				}
 				w.WriteHeader(status)
 				io.WriteString(w, `{"id":"fixture-id","state":"ready"}`)
@@ -231,14 +253,16 @@ func TestFindGroupByName(t *testing.T) {
 
 func TestAuditCountEncodesActionAndRejectsMalformedJSON(t *testing.T) {
 	action := "fixture.event + &limit=999/雪?"
+	runStart := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
 	for _, body := range []string{`{"total":37}`, `not JSON`} {
 		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodGet || r.URL.Path != "/api/audit" || r.URL.Query().Get("action") != action || r.URL.Query().Get("limit") != "1" || len(r.URL.Query()) != 2 {
+			query := r.URL.Query()
+			if r.Method != http.MethodGet || r.URL.Path != "/api/audit" || query.Get("action") != action || query.Get("limit") != "1" || len(query) != 2 {
 				t.Errorf("audit request = %s %s", r.Method, r.URL)
 			}
 			io.WriteString(w, body)
 		})
-		got, err := client.QueryAuditCount(action, time.Time{})
+		got, err := client.QueryAuditCount(action, runStart)
 		if body == "not JSON" {
 			if err == nil {
 				t.Fatal("malformed audit response accepted")
