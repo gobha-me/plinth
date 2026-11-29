@@ -106,12 +106,21 @@ func (c *Client) InstallPackage(zipPath string) (map[string]any, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	bodyBytes, readErr := io.ReadAll(resp.Body)
 	var parsed map[string]any
-	bodyBytes, _ := io.ReadAll(resp.Body)
-	_ = json.Unmarshal(bodyBytes, &parsed)
+	decodeErr := json.Unmarshal(bodyBytes, &parsed)
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		return parsed, fmt.Errorf("install: status=%d body=%s",
 			resp.StatusCode, string(bodyBytes))
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("install: read response body: %w", readErr)
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("install: decode response body: %w", decodeErr)
+	}
+	if parsed == nil {
+		return nil, fmt.Errorf("install: expected a JSON object in response body")
 	}
 	return parsed, nil
 }
