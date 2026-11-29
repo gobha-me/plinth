@@ -61,7 +61,7 @@ func TestLoginAndIndependentCookieJars(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			fmt.Fprintf(w, `{"packages":[{"id":%q}]}`, cookie.Value)
+			fmt.Fprintf(w, `{"items":[{"id":%q}]}`, cookie.Value)
 		default:
 			t.Errorf("unexpected route %s", r.URL)
 			w.WriteHeader(http.StatusNotFound)
@@ -181,12 +181,24 @@ func TestInstallPackageSuccessResponseValidation(t *testing.T) {
 	path := archiveFixture(t)
 	for _, status := range []int{http.StatusOK, http.StatusCreated} {
 		for _, tc := range []struct {
-			name       string
-			body       string
-			shortBody  bool
-			wantResult map[string]any
+			name          string
+			body          string
+			shortBody     bool
+			rejectCreated bool
+			wantResult    map[string]any
 		}{
-			{name: "empty-object", body: " \n{}\t", wantResult: map[string]any{}},
+			{
+				name:       "record-with-surrounding-whitespace",
+				body:       " \n{\"id\":\"fixture-id\",\"state\":\"ACTIVE\"}\t",
+				wantResult: map[string]any{"id": "fixture-id", "state": "ACTIVE"},
+			},
+			{name: "missing-id", body: "{}", rejectCreated: true, wantResult: map[string]any{}},
+			{
+				name:          "blank-id",
+				body:          `{"id":" \t"}`,
+				rejectCreated: true,
+				wantResult:    map[string]any{"id": " \t"},
+			},
 			{name: "malformed-json", body: `{"id":`},
 			{name: "empty-body"},
 			{name: "array-instead-of-object", body: `[]`},
@@ -206,7 +218,7 @@ func TestInstallPackageSuccessResponseValidation(t *testing.T) {
 					io.WriteString(w, tc.body)
 				})
 				result, err := client.InstallPackage(path)
-				if tc.wantResult != nil {
+				if tc.wantResult != nil && !(status == http.StatusCreated && tc.rejectCreated) {
 					if err != nil || !reflect.DeepEqual(result, tc.wantResult) {
 						t.Fatalf("InstallPackage() = (%#v, %v), want (%#v, nil)", result, err, tc.wantResult)
 					}
@@ -215,11 +227,39 @@ func TestInstallPackageSuccessResponseValidation(t *testing.T) {
 				if result != nil || err == nil {
 					t.Fatalf("InstallPackage() = (%#v, %v), want (nil, error)", result, err)
 				}
-				if tc.shortBody && !errors.Is(err, io.ErrUnexpectedEOF) {
+				if !tc.shortBody {
+					return
+				}
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
 					t.Fatalf("InstallPackage() error = %v, want wrapped unexpected EOF", err)
+				}
+				var readErr *InstallResponseReadError
+				hasCleanupID := errors.As(err, &readErr)
+				if status == http.StatusCreated {
+					if !hasCleanupID || readErr.PackageID != "fixture-id" {
+						t.Fatalf("InstallPackage() read error = %#v, want package ID fixture-id", readErr)
+					}
+				} else if hasCleanupID {
+					t.Fatalf("InstallPackage() read error supplies cleanup ID %q for HTTP %d", readErr.PackageID, status)
 				}
 			})
 		}
+	}
+}
+
+func TestInstallPackagePreservesCommittedFailure(t *testing.T) {
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		io.WriteString(w, `{"id":"fixture-id","state":"ACTIVE","failed_at_stage":"ACTIVE"}`)
+	})
+
+	result, err := client.InstallPackage(archiveFixture(t))
+	if err == nil || !strings.Contains(err.Error(), "status=500") {
+		t.Fatalf("InstallPackage() error = %v, want HTTP 500", err)
+	}
+	if result["id"] != "fixture-id" || result["state"] != "ACTIVE" {
+		t.Fatalf("InstallPackage() result = %#v, want the committed package ID and ACTIVE state", result)
 	}
 }
 
@@ -305,18 +345,24 @@ func TestInstallPackageRejectsUnreadableInput(t *testing.T) {
 }
 
 func TestReadEndpointsDecodeAndRejectMalformedJSON(t *testing.T) {
-	for _, endpoint := range []string{"packages", "groups"} {
-		for _, body := range []string{`{"` + endpoint + `":[{"id":"fixture-id","name":"fixture"}]}`, `not JSON`} {
-			t.Run(endpoint+"/"+body, func(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint string
+		envelope string
+	}{
+		{endpoint: "packages", envelope: "items"},
+		{endpoint: "groups", envelope: "groups"},
+	} {
+		for _, body := range []string{`{"` + tc.envelope + `":[{"id":"fixture-id","name":"fixture"}]}`, `not JSON`} {
+			t.Run(tc.endpoint+"/"+body, func(t *testing.T) {
 				client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-					if r.Method != http.MethodGet || r.URL.Path != "/api/"+endpoint {
+					if r.Method != http.MethodGet || r.URL.Path != "/api/"+tc.endpoint {
 						t.Errorf("list request = %s %s", r.Method, r.URL)
 					}
 					io.WriteString(w, body)
 				})
 				var result []map[string]any
 				var err error
-				if endpoint == "packages" {
+				if tc.endpoint == "packages" {
 					result, err = client.ListPackages()
 				} else {
 					result, err = client.ListGroups()
@@ -489,7 +535,7 @@ func TestEveryEndpointClosesResponseBody(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				body := &trackedBody{Reader: strings.NewReader(`{"packages":[],"groups":[],"total":3,"id":"fixture-id"}`)}
+				body := &trackedBody{Reader: strings.NewReader(`{"items":[],"groups":[],"total":3,"id":"fixture-id"}`)}
 				client.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 					return &http.Response{StatusCode: status, Header: http.Header{"Set-Cookie": {"plinth_session=fictional; Path=/"}}, Body: body}, nil
 				})
@@ -514,7 +560,7 @@ func TestDefaultClientBoundsRequestLifetime(t *testing.T) {
 		} else if remaining := time.Until(deadline); remaining <= 0 || remaining > time.Minute {
 			t.Errorf("default request has unreasonable remaining deadline %s", remaining)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"packages":[]}`))}, nil
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"items":[]}`))}, nil
 	})
 	if _, err := client.ListPackages(); err != nil {
 		t.Fatal(err)
