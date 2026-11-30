@@ -51,7 +51,7 @@ type Subscriber struct {
 // Subscriber ready for Run. Returns a non-nil error on dial / auth /
 // subscribe-ack failure; the connection is torn down internally in
 // that case.
-func Dial(id int, httpBase, sessionToken, channel string,
+func Dial(ctx context.Context, id int, httpBase, sessionToken, channel string,
 	dialTimeout time.Duration,
 	rec *observe.SubscriberRecorder) (*Subscriber, error) {
 
@@ -65,13 +65,17 @@ func Dial(id int, httpBase, sessionToken, channel string,
 	}
 	wsURL := scheme + "://" + u.Host + "/ws/events"
 
-	d := websocket.Dialer{HandshakeTimeout: dialTimeout}
-	conn, _, err := d.Dial(wsURL, http.Header{})
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	d := websocket.Dialer{}
+	conn, _, err := d.DialContext(ctx, wsURL, http.Header{})
 	if err != nil {
 		return nil, fmt.Errorf("wssub sub=%d dial: %w", id, err)
 	}
 
-	handshakeDeadline := time.Now().Add(dialTimeout)
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	handshakeDeadline, _ := ctx.Deadline()
 	_ = conn.SetReadDeadline(handshakeDeadline)
 	_ = conn.SetWriteDeadline(handshakeDeadline)
 	if err := conn.WriteJSON(map[string]any{
@@ -118,6 +122,10 @@ func Dial(id int, httpBase, sessionToken, channel string,
 		return nil, fmt.Errorf(
 			"wssub sub=%d channel %q not in subscribed[]: %v",
 			id, channel, ack["subscribed"])
+	}
+	if !stop() || ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("wssub sub=%d subscribe: %w", id, ctx.Err())
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
