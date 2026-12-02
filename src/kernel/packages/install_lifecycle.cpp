@@ -1962,10 +1962,7 @@ auto install_package(std::span<const std::byte> zip_blob, Provenance provenance,
             .report = tf.report,
         });
       }
-      // Translate UpgradeReport → PackageRecord via the new_record
-      // field. Callers (HTTP POST handler) surface the upgrade block
-      // separately; the install_package return contract is the new
-      // record only.
+      // The replacement record retains the default fresh_install=false.
       return up->new_record;
     }
   }
@@ -2312,7 +2309,8 @@ auto install_package(std::span<const std::byte> zip_blob, Provenance provenance,
                        .package_id = install_uuid,
                        .kind = "generation-publication-failed",
                        .message = published.error(),
-                       .report = {{"committed", true}, {"state", "ACTIVE"}}});
+                       .report = {{"committed", true}, {"state", "ACTIVE"}},
+                       .fresh_install = true});
   }
 
   // Build success record.
@@ -2326,6 +2324,7 @@ auto install_package(std::span<const std::byte> zip_blob, Provenance provenance,
       .frontend_entry = minimal.frontend_entry,
       .manifest_json = nlohmann::json::parse(manifest_raw, nullptr, false),
       .installed_at = std::chrono::system_clock::now(),
+      .fresh_install = true,
   };
   if (rec.manifest_json.is_discarded()) {
     rec.manifest_json = nlohmann::json::object();
@@ -2344,7 +2343,8 @@ auto install_package(std::span<const std::byte> zip_blob, Provenance provenance,
                        .package_id = rec.id,
                        .kind = report["kind"].get<std::string>(),
                        .message = report["message"].get<std::string>(),
-                       .report = std::move(report)});
+                       .report = std::move(report),
+                       .fresh_install = true});
   }
   lg.f = {};
   if (ctx.schedule_rbac_tests) {
@@ -2973,7 +2973,7 @@ auto enable_package(std::string_view package_id, const InstallerContext& ctx)
 }
 
 auto uninstall_package(std::string_view package_id, bool confirmed,
-                       const InstallerContext& ctx)
+                       const InstallerContext& ctx, bool require_current)
     -> std::expected<void, TransitionFailure> {
   if (!confirmed) {
     return std::unexpected(transition_failure(
@@ -3022,6 +3022,22 @@ auto uninstall_package(std::string_view package_id, bool confirmed,
     LockGuard(LockGuard&&) = delete;
     auto operator=(LockGuard&&) -> LockGuard& = delete;
   } lg{release_lock};
+
+  if (require_current) {
+    auto current = load_package_row(pg.conn, package_id);
+    if (!current.has_value()) {
+      const auto* code =
+          (current.error() == "not-found") ? "not-found" : "db-error";
+      return std::unexpected(transition_failure(
+          TransitionKind::UNINSTALL, package_id, code, current.error()));
+    }
+    if (current->state != "ACTIVE" && current->state != "ACTIVE_FLAGGED" &&
+        current->state != "DISABLED") {
+      return std::unexpected(transition_failure(
+          TransitionKind::UNINSTALL, package_id, "invalid-state-transition",
+          "conditional uninstall requires the current package version"));
+    }
+  }
 
   auto uninstall_drain = capabilities::drain::begin_drain(lp.name);
   struct UninstallFenceGuard {

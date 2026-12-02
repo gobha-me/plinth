@@ -266,10 +266,15 @@ auto handle_post_packages(
     if (!f.package_id.empty()) {
       body["id"] = f.package_id;
     }
+    if (f.fresh_install) {
+      body["fresh_install"] = true;
+    }
     cb(json_resp(failure_to_status(f.failed_at, f.kind), body));
     return;
   }
-  cb(json_resp(drogon::k201Created, record_to_json(*r)));
+  auto body = record_to_json(*r);
+  body["fresh_install"] = r->fresh_install;
+  cb(json_resp(drogon::k201Created, body));
 }
 
 // ─── GET /api/packages ───────────────────────────────────────────────
@@ -319,7 +324,8 @@ auto handle_get_packages(
                     "       frontend_mount, frontend_entry, installed_at "
                     "FROM plinth.packages" +
                     where +
-                    " ORDER BY installed_at DESC LIMIT $1::int OFFSET $2::int";
+                    " ORDER BY installed_at DESC, id DESC "
+                    "LIMIT $1::int OFFSET $2::int";
   std::array<const char*, 2> values = {limit_str.c_str(), offset_str.c_str()};
   PgResultPtr res(plinth::db::exec_params(conn, sql.c_str(), 2, nullptr,
                                           values.data(), nullptr, nullptr, 0),
@@ -352,7 +358,10 @@ auto handle_get_packages(
   out["items"] = std::move(rows);
   out["limit"] = limit;
   out["offset"] = offset;
-  cb(json_resp(drogon::k200OK, out));
+  auto resp = json_resp(drogon::k200OK, out);
+  // Advertise the install ownership marker and conditional DELETE together.
+  resp->addHeader("X-Plinth-Guarded-Package-Cleanup", "true");
+  cb(resp);
 }
 
 // ─── GET /api/packages/{id} ──────────────────────────────────────────
@@ -509,7 +518,11 @@ auto handle_delete_package(
     // Drogon handler signature; cb is invoked, not moved.
     std::function<void(const drogon::HttpResponsePtr&)>&& cb,
     const PackageRoutesConfig& cfg, const std::string& id) -> void {
-  bool confirmed = (req->getParameter("confirm") == "true");
+  const bool require_current =
+      req->getHeader("x-plinth-require-current-package") == "true";
+  const auto& confirmation = req->getParameter("confirm");
+  const bool confirmed =
+      confirmation == "true" || (require_current && confirmation == "current");
   InstallerContext ctx{
       .db = cfg.db,
       .caller_user_id = caller_user_id(req),
@@ -522,7 +535,7 @@ auto handle_delete_package(
       .generation_registry = cfg.generation_registry,
   };
 
-  auto r = uninstall_package(id, confirmed, ctx);
+  auto r = uninstall_package(id, confirmed, ctx, require_current);
   if (!r.has_value()) {
     cb(json_resp(transition_failure_to_status(r.error()),
                  patch_error_body(r.error())));

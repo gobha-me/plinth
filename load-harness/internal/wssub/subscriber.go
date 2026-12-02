@@ -19,6 +19,7 @@ package wssub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -30,6 +31,8 @@ import (
 
 	"github.com/gobha-me/plinth/load-harness/internal/observe"
 )
+
+const writeTimeout = 5 * time.Second
 
 // Subscriber wraps one /ws/events connection subscribed to a single
 // channel. The receive loop owns conn; writes (subscribe,
@@ -48,7 +51,7 @@ type Subscriber struct {
 // Subscriber ready for Run. Returns a non-nil error on dial / auth /
 // subscribe-ack failure; the connection is torn down internally in
 // that case.
-func Dial(id int, httpBase, sessionToken, channel string,
+func Dial(ctx context.Context, id int, httpBase, sessionToken, channel string,
 	dialTimeout time.Duration,
 	rec *observe.SubscriberRecorder) (*Subscriber, error) {
 
@@ -62,13 +65,19 @@ func Dial(id int, httpBase, sessionToken, channel string,
 	}
 	wsURL := scheme + "://" + u.Host + "/ws/events"
 
-	d := websocket.Dialer{HandshakeTimeout: dialTimeout}
-	conn, _, err := d.Dial(wsURL, http.Header{})
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	d := websocket.Dialer{}
+	conn, _, err := d.DialContext(ctx, wsURL, http.Header{})
 	if err != nil {
 		return nil, fmt.Errorf("wssub sub=%d dial: %w", id, err)
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(dialTimeout))
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	handshakeDeadline, _ := ctx.Deadline()
+	_ = conn.SetReadDeadline(handshakeDeadline)
+	_ = conn.SetWriteDeadline(handshakeDeadline)
 	if err := conn.WriteJSON(map[string]any{
 		"type":  "auth",
 		"token": sessionToken,
@@ -113,6 +122,10 @@ func Dial(id int, httpBase, sessionToken, channel string,
 		return nil, fmt.Errorf(
 			"wssub sub=%d channel %q not in subscribed[]: %v",
 			id, channel, ack["subscribed"])
+	}
+	if !stop() || ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("wssub sub=%d subscribe: %w", id, ctx.Err())
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
@@ -205,6 +218,7 @@ func (s *Subscriber) observe(raw []byte) {
 		// pong without the field is treated as stale and the next
 		// heartbeat interval closes the conn with heartbeat_timeout.
 		s.writeMu.Lock()
+		_ = s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		_ = s.conn.WriteJSON(map[string]any{
 			"type":      "pong",
 			"timestamp": int64(frame.Timestamp),
@@ -224,18 +238,18 @@ func (s *Subscriber) observe(raw []byte) {
 	})
 }
 
-// Close sends an unsubscribe frame (best effort) and tears down the
-// WS connection. Safe to call multiple times; errors are logged,
-// never returned.
+// Close attempts a graceful shutdown within a write deadline, then closes
+// the socket even if the peer has stopped reading.
 func (s *Subscriber) Close() error {
+	deadline := time.Now().Add(writeTimeout)
 	s.writeMu.Lock()
-	_ = s.conn.WriteJSON(map[string]any{
+	defer s.writeMu.Unlock()
+	_ = s.conn.SetWriteDeadline(deadline)
+	unsubscribeErr := s.conn.WriteJSON(map[string]any{
 		"type":     "unsubscribe",
 		"channels": []string{s.channel},
 	})
-	_ = s.conn.WriteMessage(websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-	s.writeMu.Unlock()
-	return s.conn.Close()
+	closeFrameErr := s.conn.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline)
+	return errors.Join(unsubscribeErr, closeFrameErr, s.conn.Close())
 }
-

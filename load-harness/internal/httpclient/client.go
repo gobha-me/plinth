@@ -5,6 +5,7 @@ package httpclient
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,13 +15,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
+
+const requestTimeout = 30 * time.Second
 
 // Client targets a single plinth kernel base URL (e.g. http://localhost:8080).
 type Client struct {
 	Base       string
 	http       *http.Client
+	ctx        context.Context
 	SessionTok string // raw session token (plaintext); set after Login.
 }
 
@@ -34,9 +39,51 @@ func New(base string) (*Client, error) {
 		Base: base,
 		http: &http.Client{
 			Jar:     jar,
-			Timeout: 30 * time.Second,
+			Timeout: requestTimeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				// A redirect can change DELETE to GET or target a different ID.
+				if via[0].Method == http.MethodDelete {
+					return http.ErrUseLastResponse
+				}
+				// Keep headers from authenticated writes on the kernel origin.
+				if origin := via[0].Header.Get("Origin"); origin != "" && origin != requestOrigin(req.URL) {
+					return http.ErrUseLastResponse
+				}
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				return nil
+			},
 		},
 	}, nil
+}
+
+// WithContext returns a client view with the same HTTP transport and cookie jar.
+func (c *Client) WithContext(ctx context.Context) *Client {
+	bound := *c
+	bound.ctx = ctx
+	return &bound
+}
+
+func (c *Client) requestContext() context.Context {
+	if c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
+}
+
+func requestOrigin(u *url.URL) string {
+	return u.Scheme + "://" + u.Host
+}
+
+func (c *Client) setCSRFHeaders(req *http.Request) {
+	req.Header.Set("Origin", requestOrigin(req.URL))
+	for _, cookie := range c.http.Jar.Cookies(req.URL) {
+		if cookie.Name == "plinth_csrf" {
+			req.Header.Set("X-Plinth-CSRF", cookie.Value)
+			return
+		}
+	}
 }
 
 // Login POSTs /api/auth/login and captures the session cookie. The raw
@@ -47,7 +94,7 @@ func (c *Client) Login(username, password string) error {
 		"username": username,
 		"password": password,
 	})
-	req, err := http.NewRequest(http.MethodPost, c.Base+"/api/auth/login",
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodPost, c.Base+"/api/auth/login",
 		bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -73,9 +120,49 @@ func (c *Client) Login(username, password string) error {
 	return fmt.Errorf("login: no plinth_session cookie in response")
 }
 
-// InstallPackage POSTs a .zip as multipart/form-data field `package`.
-// Returns the parsed JSON response (expected to include `id`, `state`).
+// RequireGuardedPackageCleanup checks that the kernel reports install ownership
+// and supports a conditional DELETE before the harness uploads any package.
+func (c *Client) RequireGuardedPackageCleanup() error {
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodGet,
+		c.Base+"/api/packages?limit=1", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Origin", requestOrigin(req.URL))
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("package cleanup compatibility check: status=%d", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Plinth-Guarded-Package-Cleanup") != "true" {
+		return fmt.Errorf("kernel lacks guarded package cleanup support; use a compatible kernel or pass --keep-driver")
+	}
+	return nil
+}
+
+// InstallResponseReadError carries the ID and install outcome when an HTTP
+// 201 response ended early after sending a complete JSON record.
+type InstallResponseReadError struct {
+	PackageID    string
+	FreshInstall bool
+	err          error
+}
+
+func (e *InstallResponseReadError) Error() string { return e.err.Error() }
+
+func (e *InstallResponseReadError) Unwrap() error { return e.err }
+
+// InstallPackage POSTs a .zip as multipart/form-data field `package` and
+// returns the parsed JSON response. HTTP 201 requires a package ID.
+// An InstallResponseReadError exposes the ID for cleanup when available.
 func (c *Client) InstallPackage(zipPath string) (map[string]any, error) {
+	if err := c.requestContext().Err(); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(zipPath)
 	if err != nil {
 		return nil, err
@@ -101,17 +188,49 @@ func (c *Client) InstallPackage(zipPath string) (map[string]any, error) {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", w.FormDataContentType())
+	c.setCSRFHeaders(req)
+	// Once the upload starts, wait for the bounded HTTP response so a
+	// committed install can still report the package ID for cleanup.
+	if err := c.requestContext().Err(); err != nil {
+		return nil, err
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	bodyBytes, readErr := io.ReadAll(resp.Body)
 	var parsed map[string]any
-	bodyBytes, _ := io.ReadAll(resp.Body)
-	_ = json.Unmarshal(bodyBytes, &parsed)
+	decodeErr := json.Unmarshal(bodyBytes, &parsed)
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		if decodeErr != nil {
+			parsed = nil
+		}
 		return parsed, fmt.Errorf("install: status=%d body=%s",
 			resp.StatusCode, string(bodyBytes))
+	}
+	id, _ := parsed["id"].(string)
+	hasID := strings.TrimSpace(id) != ""
+	if readErr != nil {
+		err := fmt.Errorf("install: read response body: %w", readErr)
+		if resp.StatusCode == http.StatusCreated && decodeErr == nil && hasID {
+			freshInstall, _ := parsed["fresh_install"].(bool)
+			return nil, &InstallResponseReadError{
+				PackageID:    id,
+				FreshInstall: freshInstall,
+				err:          err,
+			}
+		}
+		return nil, err
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("install: decode response body: %w", decodeErr)
+	}
+	if parsed == nil {
+		return nil, fmt.Errorf("install: expected a JSON object in response body")
+	}
+	if resp.StatusCode == http.StatusCreated && !hasID {
+		return nil, fmt.Errorf("install: HTTP 201 response has no package ID")
 	}
 	return parsed, nil
 }
@@ -119,54 +238,131 @@ func (c *Client) InstallPackage(zipPath string) (map[string]any, error) {
 // UninstallPackage sends DELETE /api/packages/{id}?confirm=true. Non-2xx
 // returns an error with the response body included.
 func (c *Client) UninstallPackage(id string) error {
-	req, err := http.NewRequest(http.MethodDelete,
-		c.Base+"/api/packages/"+id+"?confirm=true", nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("uninstall: status=%d body=%s",
-			resp.StatusCode, string(bodyBytes))
-	}
-	return nil
+	_, err := c.uninstallPackage(context.Background(), id, false)
+	return err
 }
 
-// ListPackages fetches /api/packages and returns the parsed body.
-func (c *Client) ListPackages() ([]map[string]any, error) {
-	req, err := http.NewRequest(http.MethodGet, c.Base+"/api/packages", nil)
+// UninstallCurrentPackage uninstalls a package only if its ID still refers
+// to the current version. It retries while the kernel reports the package
+// is locked by another operation, up to the normal request timeout in total.
+func (c *Client) UninstallCurrentPackage(id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	// Fresh installs can schedule an RBAC probe that briefly holds the
+	// package-name lock needed by DELETE.
+	delay := 100 * time.Millisecond
+	for {
+		busy, err := c.uninstallPackage(ctx, id, true)
+		if !busy {
+			return err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("%v: %w", err, ctx.Err())
+		}
+		delay = min(2*delay, time.Second)
+	}
+}
+
+func (c *Client) uninstallPackage(ctx context.Context, id string, requireCurrent bool) (busy bool, err error) {
+	confirmation := "true"
+	if requireCurrent {
+		// Older kernels reject this value instead of ignoring the guard.
+		confirmation = "current"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete,
+		c.Base+"/api/packages/"+url.PathEscape(id)+"?confirm="+confirmation, nil)
 	if err != nil {
-		return nil, err
+		return false, err
+	}
+	if requireCurrent {
+		req.Header.Set("X-Plinth-Require-Current-Package", "true")
+	}
+	c.setCSRFHeaders(req)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent ||
+		(!requireCurrent && resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return false, nil
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	if requireCurrent && resp.StatusCode == http.StatusConflict {
+		var failure struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		busy = json.Unmarshal(bodyBytes, &failure) == nil && failure.Error.Code == "in-flight-operation"
+	}
+	return busy, fmt.Errorf("uninstall: status=%d body=%s", resp.StatusCode, bodyBytes)
+}
+
+// ListPackages returns every package state, including failed installs.
+func (c *Client) ListPackages() ([]map[string]any, error) {
+	packages := make([]map[string]any, 0)
+	for {
+		page, more, err := c.listPackagesPage(len(packages))
+		if err != nil {
+			return nil, err
+		}
+		packages = append(packages, page...)
+		if !more {
+			return packages, nil
+		}
+	}
+}
+
+func (c *Client) listPackagesPage(offset int) ([]map[string]any, bool, error) {
+	const maxPageSize = 200 // Limit enforced by the kernel.
+	endpoint := fmt.Sprintf("%s/api/packages?include_failed=1&limit=%d&offset=%d",
+		c.Base, maxPageSize, offset)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, false, err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("list: status=%d body=%s",
-			resp.StatusCode, string(bodyBytes))
+		return nil, false, fmt.Errorf("list: offset=%d status=%d body=%s",
+			offset, resp.StatusCode, string(bodyBytes))
 	}
 	var out struct {
-		Packages []map[string]any `json:"packages"`
+		Items  []map[string]any `json:"items"`
+		Limit  *int             `json:"limit"`
+		Offset int              `json:"offset"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return out.Packages, nil
+	limit := maxPageSize
+	if out.Limit != nil {
+		limit = *out.Limit
+	}
+	if out.Items == nil || limit < 1 || limit > maxPageSize || len(out.Items) > limit {
+		return nil, false, fmt.Errorf("list: invalid page at offset %d", offset)
+	}
+	if out.Offset != offset {
+		return nil, false, fmt.Errorf("list: response did not confirm offset %d", offset)
+	}
+	return out.Items, len(out.Items) == limit, nil
 }
 
 // ListGroups fetches /api/groups and returns the parsed body. Response
 // shape is {"groups":[...]} per kernel/groups/handlers.cpp; each entry
 // carries at least `id` and `name`.
 func (c *Client) ListGroups() ([]map[string]any, error) {
-	req, err := http.NewRequest(http.MethodGet, c.Base+"/api/groups", nil)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodGet, c.Base+"/api/groups", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +420,7 @@ func (c *Client) QueryAuditCount(action string, _ time.Time) (int, error) {
 	q := url.Values{}
 	q.Set("action", action)
 	q.Set("limit", "1")
-	req, err := http.NewRequest(http.MethodGet,
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodGet,
 		c.Base+"/api/audit?"+q.Encode(), nil)
 	if err != nil {
 		return 0, err
@@ -254,13 +450,14 @@ func (c *Client) QueryAuditCount(action string, _ time.Time) (int, error) {
 // with the body attached.
 func (c *Client) GrantRule(groupID, rule string) error {
 	body, _ := json.Marshal(map[string]string{"rule": rule})
-	req, err := http.NewRequest(http.MethodPost,
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodPost,
 		c.Base+"/api/groups/"+groupID+"/rules",
 		bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	c.setCSRFHeaders(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err

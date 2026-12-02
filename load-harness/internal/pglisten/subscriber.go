@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"time"
 
 	"github.com/lib/pq"
@@ -27,24 +28,60 @@ import (
 )
 
 const (
-	channel          = "plinth:realtime"
-	minReconnect     = 1 * time.Second
-	maxReconnect     = 10 * time.Second
-	pingIntervalSecs = 90 // pq.Listener.Ping cadence is internal; we rely on its default
+	channel        = "plinth:realtime"
+	minReconnect   = 1 * time.Second
+	maxReconnect   = 10 * time.Second
+	startupTimeout = 30 * time.Second
 )
 
 // Subscriber wraps one pq.Listener + an ID used to tag observations.
 type Subscriber struct {
 	id       int
 	listener *pq.Listener
+	cancel   context.CancelFunc
 	rec      *observe.SubscriberRecorder
 }
 
+// pq holds its listener lock during connection startup and LISTEN. Closing the
+// raw socket independently of that lock interrupts either operation.
+type listenerDialer struct {
+	ctx    context.Context
+	dialer net.Dialer
+}
+
+func (d *listenerDialer) Dial(network, address string) (net.Conn, error) {
+	return d.dial(d.ctx, network, address)
+}
+
+func (d *listenerDialer) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(d.ctx, timeout)
+	defer cancel()
+	return d.dial(ctx, network, address)
+}
+
+func (d *listenerDialer) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := d.dialer.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(d.ctx, func() { _ = conn.Close() })
+	return &listenerConn{Conn: conn, stop: stop}, nil
+}
+
+type listenerConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *listenerConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
+
 // New opens a connection, starts a pq.Listener against the DSN, and
-// subscribes to "plinth:realtime". The returned Subscriber is ready
-// for Run(ctx); Close unsubscribes and releases the underlying
-// connection.
-func New(id int, dsn string, rec *observe.SubscriberRecorder) (*Subscriber, error) {
+// subscribes to "plinth:realtime" within the startup context. The returned
+// Subscriber owns the connection until Close.
+func New(ctx context.Context, id int, dsn string, rec *observe.SubscriberRecorder) (*Subscriber, error) {
 	eventCallback := func(ev pq.ListenerEventType, err error) {
 		// Informational: reconnects are not lost-notify signals per se,
 		// but they are secondary signals worth noticing (ICD §7.3).
@@ -60,12 +97,32 @@ func New(id int, dsn string, rec *observe.SubscriberRecorder) (*Subscriber, erro
 		}
 	}
 
-	listener := pq.NewListener(dsn, minReconnect, maxReconnect, eventCallback)
-	if err := listener.Listen(channel); err != nil {
-		_ = listener.Close()
+	ctx, finishStartup := context.WithTimeout(ctx, startupTimeout)
+	defer finishStartup()
+	listenerCtx, cancelListener := context.WithCancel(context.Background())
+	dialer := &listenerDialer{ctx: listenerCtx}
+	listener := pq.NewDialListener(dialer, dsn, minReconnect, maxReconnect, eventCallback)
+	sub := &Subscriber{id: id, listener: listener, cancel: cancelListener, rec: rec}
+
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(closed)
+		_ = sub.Close()
+	})
+	err := listener.Listen(channel)
+	if !stop() {
+		<-closed
+		err = ctx.Err()
+	} else if ctx.Err() != nil {
+		_ = sub.Close()
+		err = ctx.Err()
+	} else if err != nil {
+		_ = sub.Close()
+	}
+	if err != nil {
 		return nil, fmt.Errorf("pglisten sub=%d LISTEN %q: %w", id, channel, err)
 	}
-	return &Subscriber{id: id, listener: listener, rec: rec}, nil
+	return sub, nil
 }
 
 // Run blocks until ctx is cancelled, draining notifications into the
@@ -127,10 +184,14 @@ func (s *Subscriber) observe(n *pq.Notification) {
 	})
 }
 
-// Close shuts down the pq.Listener. Safe to call multiple times (pq
-// itself is idempotent on Close).
+// Close shuts down the pq.Listener and drains its channel until the
+// library's listener goroutine exits.
 func (s *Subscriber) Close() error {
-	return s.listener.Close()
+	s.cancel()
+	err := s.listener.Close()
+	for range s.listener.Notify {
+	}
+	return err
 }
 
 func trunc(v string, n int) string {
