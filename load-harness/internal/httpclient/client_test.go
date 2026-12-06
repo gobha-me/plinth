@@ -421,6 +421,112 @@ func TestReadEndpointsDecodeAndRejectMalformedJSON(t *testing.T) {
 	}
 }
 
+func TestListPackagesPagination(t *testing.T) {
+	type page struct {
+		offset string
+		body   string
+	}
+	first := page{"0", `{"items":[{"id":"first","state":"ACTIVE"},{"id":"second","state":"INSTALL_FAILED"}],"limit":2,"offset":0}`}
+	firstItems := []map[string]any{{"id": "first", "state": "ACTIVE"}, {"id": "second", "state": "INSTALL_FAILED"}}
+	for _, tc := range []struct {
+		name      string
+		pages     []page
+		want      []map[string]any
+		wantError string
+	}{
+		{
+			name: "accumulate-in-order-until-short-page",
+			pages: []page{
+				first,
+				{"2", `{"items":[{"id":"third","state":"SUPERSEDED"},{"id":"fourth","state":"ACTIVE"}],"limit":2,"offset":2}`},
+				{"4", `{"items":[{"id":"fifth","state":"ACTIVE"}],"limit":2,"offset":4}`},
+			},
+			want: []map[string]any{firstItems[0], firstItems[1], {"id": "third", "state": "SUPERSEDED"}, {"id": "fourth", "state": "ACTIVE"}, {"id": "fifth", "state": "ACTIVE"}},
+		},
+		{
+			name:  "empty-final-page-after-full-page",
+			pages: []page{first, {"2", `{"items":[],"limit":2,"offset":2}`}},
+			want:  firstItems,
+		},
+		{
+			name:      "reject-repeated-offset",
+			pages:     []page{first, {"2", `{"items":[{"id":"first"}],"limit":2,"offset":0}`}},
+			wantError: "response did not confirm offset 2",
+		},
+		{
+			name:      "reject-missing-later-offset",
+			pages:     []page{first, {"2", `{"items":[],"limit":2}`}},
+			wantError: "response did not confirm offset 2",
+		},
+		{
+			name:      "reject-initial-offset-mismatch",
+			pages:     []page{{"0", `{"items":[],"limit":2,"offset":1}`}},
+			wantError: "response did not confirm offset 0",
+		},
+		{
+			name:      "reject-oversized-page",
+			pages:     []page{{"0", `{"items":[{"id":"first"},{"id":"second"}],"limit":1,"offset":0}`}},
+			wantError: "invalid page at offset 0",
+		},
+		{
+			name:      "reject-zero-limit",
+			pages:     []page{{"0", `{"items":[],"limit":0,"offset":0}`}},
+			wantError: "invalid page at offset 0",
+		},
+		{
+			name:      "reject-limit-above-kernel-maximum",
+			pages:     []page{{"0", `{"items":[],"limit":201,"offset":0}`}},
+			wantError: "invalid page at offset 0",
+		},
+		{
+			name:      "reject-missing-items",
+			pages:     []page{{"0", `{"limit":2,"offset":0}`}},
+			wantError: "invalid page at offset 0",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := New("http://fixture.invalid")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bodies []*trackedBody
+			client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if len(bodies) >= len(tc.pages) {
+					t.Errorf("unexpected extra package-list request: %s", r.URL)
+					return nil, errors.New("unexpected extra page")
+				}
+				if len(bodies) > 0 && !bodies[len(bodies)-1].closed {
+					t.Error("previous page body must close before requesting another page")
+				}
+				page := tc.pages[len(bodies)]
+				wantQuery := url.Values{"include_failed": {"1"}, "limit": {"200"}, "offset": {page.offset}}
+				if r.Method != http.MethodGet || r.URL.Path != "/api/packages" || !reflect.DeepEqual(r.URL.Query(), wantQuery) {
+					t.Errorf("package-list request = %s %s, want GET /api/packages?%s", r.Method, r.URL, wantQuery.Encode())
+				}
+				body := &trackedBody{Reader: strings.NewReader(page.body)}
+				bodies = append(bodies, body)
+				return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+			})
+			got, err := client.ListPackages()
+			if tc.wantError != "" {
+				if got != nil || err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Errorf("ListPackages() = (%v, %v), want nil and error containing %q", got, err, tc.wantError)
+				}
+			} else if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("ListPackages() = (%v, %v), want (%v, nil)", got, err, tc.want)
+			}
+			if len(bodies) != len(tc.pages) {
+				t.Errorf("list requests = %d, want %d", len(bodies), len(tc.pages))
+			}
+			for i, body := range bodies {
+				if !body.closed {
+					t.Errorf("page %d body was not closed", i)
+				}
+			}
+		})
+	}
+}
+
 func TestFindGroupByName(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, want string
@@ -470,8 +576,15 @@ func TestUninstallAndGrantRuleStatusBoundaries(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%d", method, status), func(t *testing.T) {
 				client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 					if method != "grant" {
-						if r.Method != http.MethodDelete || r.URL.Path != "/api/packages/fixture-id" || r.URL.RawQuery != "confirm=true" {
+						confirmation, guard := "confirm=true", ""
+						if method == "uninstall-current" {
+							confirmation, guard = "confirm=current", "true"
+						}
+						if r.Method != http.MethodDelete || r.URL.Path != "/api/packages/fixture-id" || r.URL.RawQuery != confirmation {
 							t.Errorf("uninstall request = %s %s", r.Method, r.URL)
+						}
+						if got := r.Header.Get("X-Plinth-Require-Current-Package"); got != guard {
+							t.Errorf("current-package guard = %q, want %q", got, guard)
 						}
 					} else {
 						var payload map[string]string
@@ -492,6 +605,7 @@ func TestUninstallAndGrantRuleStatusBoundaries(t *testing.T) {
 					err = client.UninstallPackage("fixture-id")
 				case "uninstall-current":
 					err = client.UninstallCurrentPackage("fixture-id")
+					wantError = status != http.StatusNoContent
 				default:
 					err = client.GrantRule("fixture-id", "fixture.雪\"")
 					wantError = wantError && status != 409
@@ -501,6 +615,65 @@ func TestUninstallAndGrantRuleStatusBoundaries(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestUninstallCurrentPackageRetriesOnlyInFlightConflict(t *testing.T) {
+	type response struct {
+		status int
+		body   string
+	}
+	busy := response{http.StatusConflict, `{"error":{"code":"in-flight-operation"}}`}
+	terminal := response{http.StatusConflict, `{"error":{"code":"invalid-state-transition"}}`}
+	for _, tc := range []struct {
+		name      string
+		responses []response
+		wantError string
+	}{
+		{"busy-then-success", []response{busy, {http.StatusNoContent, ""}}, ""},
+		{"terminal-conflict", []response{terminal}, "invalid-state-transition"},
+		{"busy-then-terminal", []response{busy, terminal}, "invalid-state-transition"},
+		{"unstructured-conflict", []response{{http.StatusConflict, "fictional conflict"}}, "fictional conflict"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := New("http://fixture.invalid")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bodies []*trackedBody
+			client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodDelete || r.URL.RequestURI() != "/api/packages/fixture-id?confirm=current" || r.Header.Get("X-Plinth-Require-Current-Package") != "true" {
+					t.Errorf("guarded retry request = %s %s (guard %q)", r.Method, r.URL, r.Header.Get("X-Plinth-Require-Current-Package"))
+				}
+				if len(bodies) >= len(tc.responses) {
+					t.Error("unexpected extra uninstall attempt")
+					return nil, errors.New("unexpected uninstall attempt")
+				}
+				if len(bodies) > 0 && !bodies[len(bodies)-1].closed {
+					t.Error("previous response body must close before retry")
+				}
+				resp := tc.responses[len(bodies)]
+				body := &trackedBody{Reader: strings.NewReader(resp.body)}
+				bodies = append(bodies, body)
+				return &http.Response{StatusCode: resp.status, Body: body}, nil
+			})
+			err = client.UninstallCurrentPackage("fixture-id")
+			if tc.wantError == "" {
+				if err != nil {
+					t.Errorf("UninstallCurrentPackage() error = %v, want nil", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "status=409") || !strings.Contains(err.Error(), tc.wantError) {
+				t.Errorf("UninstallCurrentPackage() error = %v, want status=409 and %q", err, tc.wantError)
+			}
+			if len(bodies) != len(tc.responses) {
+				t.Errorf("uninstall attempts = %d, want %d", len(bodies), len(tc.responses))
+			}
+			for i, body := range bodies {
+				if !body.closed {
+					t.Errorf("response body %d was not closed", i)
+				}
+			}
+		})
 	}
 }
 
@@ -532,7 +705,7 @@ func TestAuthenticatedWritesSendCSRFHeaders(t *testing.T) {
 		},
 		{
 			name:           "uninstall-current",
-			request:        "DELETE /api/packages/fixture%2Fid%3F%23%25?confirm=true",
+			request:        "DELETE /api/packages/fixture%2Fid%3F%23%25?confirm=current",
 			requireCurrent: "true",
 			call:           func(c *Client) error { return c.UninstallCurrentPackage("fixture/id?#%") },
 		},

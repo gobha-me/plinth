@@ -58,7 +58,9 @@ func TestPackageCleanupAfterStartupFailure(t *testing.T) {
 		driverBody       string
 		sidecar          installResponse
 		keepDriver       bool
+		legacyKernel     bool
 		sidecarConflict  bool
+		sidecarBusyOnce  bool
 		groupLookupFails bool
 		wantError        string
 		wantDeletes      []string
@@ -71,11 +73,17 @@ func TestPackageCleanupAfterStartupFailure(t *testing.T) {
 			wantDeletes: []string{"sidecar-id", "driver-id"},
 		},
 		{
-			name:       "keep-driver-and-sidecar",
-			driverBody: freshDriver,
-			sidecar:    shortFreshSidecar,
-			keepDriver: true,
-			wantError:  shortError,
+			name:         "keep-driver-and-sidecar",
+			driverBody:   freshDriver,
+			sidecar:      shortFreshSidecar,
+			keepDriver:   true,
+			legacyKernel: true,
+			wantError:    shortError,
+		},
+		{
+			name:         "reject-incompatible-kernel-before-upload",
+			legacyKernel: true,
+			wantError:    "kernel lacks guarded package cleanup support; use a compatible kernel or pass --keep-driver",
 		},
 		{
 			name:        "preserve-upgraded-driver",
@@ -127,6 +135,14 @@ func TestPackageCleanupAfterStartupFailure(t *testing.T) {
 			wantDeletes: []string{"driver-id"},
 		},
 		{
+			name:            "retry-busy-sidecar-before-driver-cleanup",
+			driverBody:      freshDriver,
+			sidecar:         shortFreshSidecar,
+			sidecarBusyOnce: true,
+			wantError:       shortError,
+			wantDeletes:     []string{"sidecar-id", "sidecar-id", "driver-id"},
+		},
+		{
 			name:       "unwind-both-fresh-installs-after-later-setup-failure",
 			driverBody: freshDriver,
 			sidecar: installResponse{
@@ -141,6 +157,7 @@ func TestPackageCleanupAfterStartupFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
 			var requests []string
+			var sidecarDeleteAttempts int
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -150,6 +167,16 @@ func TestPackageCleanupAfterStartupFailure(t *testing.T) {
 				case "POST /api/auth/login":
 					requests = append(requests, request)
 					http.SetCookie(w, &http.Cookie{Name: "plinth_session", Value: "fixture-session", Path: "/"})
+				case "GET /api/packages?limit=1":
+					requests = append(requests, request)
+					if r.Header.Get("Cache-Control") != "no-cache" || r.Header.Get("Origin") != "http://"+r.Host {
+						t.Error("compatibility probe must be fresh and originate from the kernel URL")
+					}
+					if !tc.legacyKernel {
+						w.Header().Set("X-Plinth-Guarded-Package-Cleanup", "true")
+					}
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, `{"items":[],"limit":1,"offset":0}`)
 				case "POST /api/packages":
 					file, header, err := r.FormFile("package")
 					if err != nil {
@@ -175,14 +202,25 @@ func TestPackageCleanupAfterStartupFailure(t *testing.T) {
 						t.Errorf("unexpected fixture upload %q", header.Filename)
 						w.WriteHeader(http.StatusBadRequest)
 					}
-				case "DELETE /api/packages/sidecar-id?confirm=true", "DELETE /api/packages/driver-id?confirm=true":
+				case "DELETE /api/packages/sidecar-id?confirm=current", "DELETE /api/packages/driver-id?confirm=current":
 					requests = append(requests, request)
 					if guard := r.Header.Get("X-Plinth-Require-Current-Package"); guard != "true" {
 						t.Errorf("%s current-package guard = %q, want true", request, guard)
 					}
-					if r.URL.Path == "/api/packages/sidecar-id" && tc.sidecarConflict {
-						w.WriteHeader(http.StatusConflict)
-						return
+					if r.URL.Path == "/api/packages/sidecar-id" {
+						sidecarDeleteAttempts++
+						if tc.sidecarBusyOnce && sidecarDeleteAttempts == 1 {
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusConflict)
+							io.WriteString(w, `{"error":{"code":"in-flight-operation"}}`)
+							return
+						}
+						if tc.sidecarConflict {
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusConflict)
+							io.WriteString(w, `{"error":{"code":"invalid-state-transition"}}`)
+							return
+						}
 					}
 					w.WriteHeader(http.StatusNoContent)
 				case "GET /api/groups":
@@ -217,12 +255,18 @@ func TestPackageCleanupAfterStartupFailure(t *testing.T) {
 				t.Errorf("lh0 should report the sidecar cleanup conflict, got:\n%s", output)
 			}
 
-			want := []string{"POST /api/auth/login", "POST /api/packages driver.zip", "POST /api/packages sidecar.zip"}
+			want := []string{"POST /api/auth/login"}
+			if !tc.keepDriver {
+				want = append(want, "GET /api/packages?limit=1")
+			}
+			if !tc.legacyKernel || tc.keepDriver {
+				want = append(want, "POST /api/packages driver.zip", "POST /api/packages sidecar.zip")
+			}
 			if tc.groupLookupFails {
 				want = append(want, "GET /api/groups")
 			}
 			for _, id := range tc.wantDeletes {
-				want = append(want, "DELETE /api/packages/"+id+"?confirm=true")
+				want = append(want, "DELETE /api/packages/"+id+"?confirm=current")
 			}
 			mu.Lock()
 			defer mu.Unlock()

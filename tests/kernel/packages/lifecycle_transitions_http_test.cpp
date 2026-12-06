@@ -229,6 +229,20 @@ TEST_CASE("conditional HTTP uninstall preserves the current package version",
 
   plinth::http_test::HttpTestFixture fx;
   const auto token = fx.seed_admin("conditional_uninstall_admin");
+
+  auto probe = drogon::HttpRequest::newHttpRequest();
+  probe->setMethod(drogon::Get);
+  probe->setPath("/api/packages?limit=1");
+  probe->addCookie("plinth_session", token);
+  probe->addHeader("Cache-Control", "no-cache");
+  probe->addHeader("Origin",
+                   "http://127.0.0.1:" +
+                       std::to_string(plinth::ws_test::test_server_port()));
+  const auto capability = fx.dispatch(probe);
+  REQUIRE(capability->getStatusCode() == drogon::k200OK);
+  REQUIRE(capability->getHeader("x-plinth-guarded-package-cleanup") == "true");
+  CHECK(parse_json_body(capability)["limit"].asInt() == 1);
+
   const auto v1_id = install_v1_via_http(fx, token);
   const auto v2_zip = read_fixture_zip("upgrade-v2");
   REQUIRE_FALSE(v2_zip.empty());
@@ -239,9 +253,13 @@ TEST_CASE("conditional HTTP uninstall preserves the current package version",
   REQUIRE(v2_id != v1_id);
   plinth::ws_test::settle_fixture_work();
 
-  auto stale_delete = fx.build_delete(v1_id, true, token);
-  stale_delete->addHeader("x-plinth-require-current-package", "true");
-  const auto rejected = fx.dispatch(stale_delete);
+  auto guarded_delete = [&](const std::string& id) {
+    auto req = fx.build_delete(id, false, token);
+    req->setPath("/api/packages/" + id + "?confirm=current");
+    req->addHeader("x-plinth-require-current-package", "true");
+    return req;
+  };
+  const auto rejected = fx.dispatch(guarded_delete(v1_id));
   REQUIRE(rejected->getStatusCode() == drogon::k409Conflict);
   CHECK(parse_json_body(rejected)["error"]["code"].asString() ==
         "invalid-state-transition");
@@ -258,9 +276,7 @@ TEST_CASE("conditional HTTP uninstall preserves the current package version",
   REQUIRE_FALSE(ec);
   CHECK(active.filename().string() == "1.3.0");
 
-  auto current_delete = fx.build_delete(v2_id, true, token);
-  current_delete->addHeader("x-plinth-require-current-package", "true");
-  const auto removed = fx.dispatch(current_delete);
+  const auto removed = fx.dispatch(guarded_delete(v2_id));
   REQUIRE(removed->getStatusCode() == drogon::k204NoContent);
   CHECK(pg.scalar("SELECT COUNT(*) FROM plinth.packages WHERE id='" + v2_id +
                   "'") == "0");
