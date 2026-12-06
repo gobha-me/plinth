@@ -53,6 +53,10 @@ const wsFanoutChannel = "plinth:ext:lh1storm:stormevent"
 
 const setupFailureExitCode = 2
 
+// Bound each diagnostic phase independently so a stalled audit query cannot
+// prevent an attempt to collect the final package snapshot.
+const diagnosticTimeout = 30 * time.Second
+
 // Audit actions sampled at ws-fanout teardown per ICD-LH-2 §7.1.
 // Broker-subsystem audit events from ICD-0.5.2 §Audit Events plus
 // the realtime pipeline errors LH-1 already tailed.
@@ -483,6 +487,7 @@ func run() int {
 	}()
 
 	wg.Wait()
+	cancel()
 	if startupCtx.Err() != nil {
 		fmt.Printf("\ninterrupt received, winding down...\n")
 	}
@@ -491,47 +496,46 @@ func run() int {
 	// to land at subscribers before cancelling the subscriber context
 	// and closing connections. Matches the §6.3 exit-code-0 tolerance
 	// (observed/emitted ≥ 0.99 accepts a few boundary notifies).
+	// A signal stops the producers, not this bounded diagnostic teardown.
 	exitCode := 0
 	var sidecarResult sidecarCounters
+	var sidecarErr error
 	var auditCounts map[string]int
 	if profile.Name == "storm" || profile.Name == "ws-fanout" {
-		select {
-		case <-startupCtx.Done():
-		case <-time.After(time.Second):
-		}
+		<-time.After(time.Second)
 	}
 	if profile.Name == "storm" {
 		stopSubscribers()
 	}
 	if profile.Name == "ws-fanout" {
-		// ws-fanout: sidecar counters read before we tear down the
-		// subscriber fleet — the sidecar's bc+handler have already
-		// received everything in-flight by now (same 1s grace). The
-		// read goes through admin's WS to the same extension.
-		if profile.JsSubscribers > 0 && startupCtx.Err() == nil {
-			var err error
-			sidecarResult, err = readSidecarCounters(startupCtx, *kernel, startupAdmin.SessionTok)
-			if err != nil {
-				log.Printf("sidecar read_counters failed (non-fatal): %v", err)
+		// Read sidecar counters after the grace period and before
+		// closing subscribers. Use a fresh deadline even after SIGINT
+		// or SIGTERM; the signal context belongs to setup and producers.
+		if profile.JsSubscribers > 0 {
+			readCtx, cancelRead := context.WithTimeout(context.Background(), diagnosticTimeout)
+			sidecarResult, sidecarErr = readSidecarCounters(readCtx, *kernel, startupAdmin.SessionTok)
+			cancelRead()
+			if sidecarErr != nil {
+				log.Printf("sidecar read_counters failed (diagnostics incomplete): %v", sidecarErr)
 			}
 		}
 		stopSubscribers()
 
 		// Audit count sampling per ICD-LH-2 §8. Use runStartTs as the
 		// lower bound; kernel.admin grants the read via /api/audit.
+		auditCtx, cancelAudit := context.WithTimeout(context.Background(), diagnosticTimeout)
+		auditAdmin := startupAdmin.WithContext(auditCtx)
 		auditCounts = map[string]int{}
 		for _, action := range wsFanoutAuditActions {
-			if startupCtx.Err() != nil {
-				break
-			}
-			n, err := startupAdmin.QueryAuditCount(action, runStartTs)
+			n, err := auditAdmin.QueryAuditCount(action, runStartTs)
 			if err != nil {
-				log.Printf("audit count %q failed (non-fatal): %v",
+				log.Printf("audit count %q failed (diagnostics incomplete): %v",
 					action, err)
 				continue
 			}
 			auditCounts[action] = n
 		}
+		cancelAudit()
 	}
 
 	rec.Print()
@@ -544,19 +548,25 @@ func run() int {
 	if profile.Name == "ws-fanout" {
 		emitted := int(atomic.LoadInt64(&emittedCount))
 		subRec.Print(emitted)
-		printSidecar(sidecarResult, emitted, profile.JsSubscribers)
+		if sidecarErr == nil {
+			printSidecar(sidecarResult, emitted, profile.JsSubscribers)
+		}
 		printAuditCounts(auditCounts)
 		exitCode = wsFanoutExitCode(rec, subRec, sidecarResult,
 			auditCounts, emitted, profile.Subscribers,
 			profile.JsSubscribers)
+		if sidecarErr != nil {
+			exitCode = 1
+		}
 	}
 
-	if startupCtx.Err() != nil {
-		return exitCode
-	}
-	// Final package-state snapshot.
-	if pkgs, err := startupAdmin.ListPackages(); err != nil {
-		log.Printf("package state snapshot failed: %v", err)
+	// Final package-state snapshot, including after interrupted runs.
+	// The overall deadline also bounds a multi-page package listing.
+	snapshotCtx, cancelSnapshot := context.WithTimeout(context.Background(), diagnosticTimeout)
+	defer cancelSnapshot()
+	if pkgs, err := startupAdmin.WithContext(snapshotCtx).ListPackages(); err != nil {
+		log.Printf("package state snapshot failed (diagnostics incomplete): %v", err)
+		exitCode = 1
 	} else {
 		byState := map[string]int{"INSTALL_FAILED": 0}
 		for _, p := range pkgs {
@@ -892,7 +902,7 @@ func wsFanoutExitCode(rec *observe.Recorder,
 		return 1
 	}
 	for _, action := range wsFanoutAuditActions {
-		if n, ok := auditCounts[action]; ok && n > 0 {
+		if n, ok := auditCounts[action]; !ok || n != 0 {
 			return 1
 		}
 	}

@@ -155,11 +155,16 @@ On failure: ROLLBACK (state stays DISABLED), structured error response, best-eff
 
 ### UNINSTALLING (from ACTIVE / ACTIVE_FLAGGED / DISABLED / INSTALL_FAILED / SUPERSEDED)
 
-Entry: `DELETE /api/packages/{id}?confirm=true`. RBAC `packages.install`. Missing `?confirm=true` → `confirmation-required` (409) — returned BEFORE any state change or audit event. The audit trail only records confirmed uninstalls.
+Entry: `DELETE /api/packages/{id}?confirm=true` (ordinary uninstall), or
+`DELETE /api/packages/{id}?confirm=current` with
+`X-Plinth-Require-Current-Package: true` (guarded uninstall). RBAC
+`packages.install`. Invalid or missing confirmation → `confirmation-required`
+(409) — returned BEFORE any state change or audit event. The audit trail
+only records confirmed uninstalls.
 
 Stage body (multi-transaction; each labeled):
 
-1. **Pre-flight (no DB writes).** Reject if state = `UNINSTALLING` (409, `already-uninstalling`). Reject if `?confirm=true` absent (409, `confirmation-required`). SELECT the row, capture `name` and `version`. Acquire advisory lock on name.
+1. **Pre-flight (no DB writes).** Reject invalid or missing confirmation (409, `confirmation-required`). SELECT the row, capture `name` and `version`; reject if state = `UNINSTALLING` (409, `already-uninstalling`). Acquire advisory lock on name. For guarded uninstall, re-read the target ID under that lock and require ACTIVE, ACTIVE_FLAGGED or DISABLED; reject any other state before touching the package.
 2. **Transaction A — mark-uninstalling.** UPDATE `plinth.packages` row: `state = 'UNINSTALLING'`, `uninstalling_at = NOW()`. COMMIT.
 3. Emit audit event `packages.uninstall_confirmed{name, version, uninstalled_by_user_id, prior_state}`. This is the destructive-action marker — from here on the uninstall will drive to completion or a recoverable mid-state.
 4. **Route + capability unregister (in-memory, pre-transaction).** `asset_server::unregister_routes(name, version)`, unregister SPA mount if present, `plinth::capabilities::unregister_capability` bulk. These are reversible only via re-registration from DB state; after step 5 below they can no longer be reversed.
@@ -262,7 +267,16 @@ GET    /ext/{name}/{version}/*        — static asset (from 0.4.4)
 
 ### POST /api/packages (extended for upgrade)
 
-Auth / RBAC / request shape: unchanged from 0.4.4. The response shape is unchanged on first install. On upgrade the response body adds a `supersedes` block:
+Auth / RBAC / request shape: unchanged from 0.4.4. A successful
+HTTP 201 install response includes a boolean `fresh_install`: true when
+a new package was committed, false on upgrade. An error after fresh
+activation committed may also carry `state: "ACTIVE"`, the package ID
+and `fresh_install: true`. An absent marker does not establish ownership;
+failed or indeterminate activation must not be assumed to be a committed
+fresh install. The marker describes the install outcome at response time,
+not a guarantee that the ID remains current later.
+
+On upgrade the response body adds a `supersedes` block:
 
 ```json
 {
@@ -270,6 +284,7 @@ Auth / RBAC / request shape: unchanged from 0.4.4. The response shape is unchang
   "name": "notes",
   "version": "1.3.0",
   "state": "ACTIVE",
+  "fresh_install": false,
   "provenance": "user",
   "installed_at": "2026-05-01T12:00:00Z",
   "frontend_mount": null,
@@ -328,16 +343,34 @@ Status codes:
 | Missing RBAC rule | 403 |
 | Advisory lock held (another transition in flight for same name) | 409 `in-flight-operation` |
 
+### GET /api/packages (guarded cleanup capability)
+
+A successful list response includes
+`X-Plinth-Guarded-Package-Cleanup: true` to advertise both the
+`fresh_install` marker and conditional DELETE support. The list endpoint
+requires `packages.read`. Clients relying on these guarantees should check
+the capability before uploading; older kernels may not advertise it.
+
 ### DELETE /api/packages/{id}
 
-Auth / RBAC identical to PATCH. Query parameter `confirm=true` required.
+Auth / RBAC identical to PATCH. Ordinary uninstall remains available via
+`confirm=true`. For a conditional uninstall, send `confirm=current`
+together with `X-Plinth-Require-Current-Package: true` (the header also
+enables the guard with `confirm=true`). The guard re-checks the target
+ID's current state under the package-name lock. It rejects superseded,
+failed, or otherwise non-current targets, preventing accidental removal
+of a replacement version. A successful guarded uninstall returns 204
+and still removes the entire package, not just the requested version.
+Older kernels reject `confirm=current`; clients must not fall back to
+ordinary uninstall when conditional cleanup is required.
 
 Status codes:
 | Condition | Status |
 |---|---|
 | Success — uninstall completed | 204 |
 | Unknown id | 404 |
-| `?confirm=true` absent | 409 `confirmation-required` |
+| Missing or invalid confirmation (including `confirm=current` without the guard header) | 409 `confirmation-required` |
+| Guarded target not current | 409 `invalid-state-transition` |
 | Current state = UNINSTALLING | 409 `already-uninstalling` |
 | Missing RBAC rule | 403 |
 | Advisory lock held | 409 `in-flight-operation` |
@@ -563,7 +596,7 @@ Surfaced in `TransitionFailure.report` as structured JSON. Top-level `kind`:
 | `already-disabled` | disable | State is already DISABLED. |
 | `already-enabled` | enable | State is already ACTIVE or ACTIVE_FLAGGED. |
 | `already-uninstalling` | uninstall | State is already UNINSTALLING. |
-| `confirmation-required` | uninstall | `?confirm=true` not in request query. |
+| `confirmation-required` | uninstall | Missing or invalid uninstall confirmation. |
 | `checksum-mismatch-on-enable` | enable | Re-computed checksum doesn't match `plinth.packages.manifest_checksum`. |
 | `in-flight-operation` | any | Advisory lock held by another transition for the same name. |
 | `upgrade-version-not-newer` | upgrade | SemVer compare: incoming version ≤ current version. |
@@ -581,7 +614,7 @@ All failure events log to `plinth.audit_log` as `packages.{transition}_failed{na
 
 ## Security Constraints
 
-1. **Uninstall is destructive and requires explicit confirmation.** The `?confirm=true` query param is checked before any state mutation or audit event. A request without `confirm` is a pure read — no lock acquired, no row touched. This prevents CSRF or accidental-click attacks from uninstalling packages.
+1. **Uninstall is destructive and requires explicit confirmation.** The ordinary `?confirm=true` or guarded `?confirm=current` with the required header is checked before any state mutation or audit event. A request without valid confirmation acquires no lock and touches no row. Guarded uninstall additionally checks the target ID's current state under the package-name lock. The usual authentication, RBAC and CSRF requirements remain in force.
 
 2. **Upgrade cannot downgrade.** SemVer comparison is strict-greater-than: same version is rejected (`upgrade-version-not-newer`). This prevents an attacker with install credentials from quietly replacing a newer signed package with an older vulnerable one. (Full provenance / signature verification is deferred per DESIGN §7.2; the version-monotone rule is the 0.4.5-era defense.)
 

@@ -157,7 +157,11 @@ Each `--tier` field can be overridden individually via
    `fixtures/driver.zip` — exercises the install lifecycle under
    LH-0 load. Poll is not strictly needed: the `InstallPackage` call
    itself runs to terminal state (ACTIVE or INSTALL_FAILED) before
-   returning.
+   returning. Before uploading with automatic cleanup enabled, probe
+   `GET /api/packages?limit=1` (requires `packages.read`) for
+   `X-Plinth-Guarded-Package-Cleanup: true`. If the kernel does not
+   advertise support, fail setup before uploading; `--keep-driver`
+   explicitly opts out of both the probe and automatic cleanup.
 3. For each of N workers, log in separately — the kernel's
    `ConnectionRegistry::register_connection` displaces duplicate
    `(auth_type, id)` pairs (ICD-0.1.6 §Auth), so workers must hold
@@ -173,8 +177,19 @@ Each `--tier` field can be overridden individually via
      exits the worker to avoid tight-looping).
 5. On `--duration` elapsed OR SIGINT/SIGTERM: cancel workers, join,
    print p50/p95/p99 + error breakdown + `plinth.packages` state
-   histogram (fetched via `GET /api/packages`).
-6. Unless `--keep-driver`, `DELETE /api/packages/{id}?confirm=true`.
+   histogram (fetched via `GET /api/packages`). Diagnostic queries
+   have bounded deadlines independent of the worker/signal context;
+   a failed required diagnostic means exit 1, not a clean result.
+6. Unless `--keep-driver`, clean up only packages whose install response
+   explicitly identifies them as committed fresh installs
+   (`fresh_install: true` with a known ID). Send
+   `DELETE /api/packages/{id}?confirm=current` with
+   `X-Plinth-Require-Current-Package: true`; the kernel rejects cleanup
+   if the ID is no longer current. This applies on setup failure as well
+   as normal and signal shutdown. Clean up the sidecar before the driver
+   when present. Retain upgrades and packages with unknown ownership.
+   Retry structured `in-flight-operation` conflicts within the cleanup
+   deadline; report other cleanup failures.
 
 ## 6. Success criteria
 

@@ -41,6 +41,12 @@ runs independently of the plinth kernel toolchain.
   `POST /api/auth/bootstrap` once with that token, username, and password.
   Remove the token from the environment after bootstrap. See
   [`docs/architecture/01-identity.md`](../docs/architecture/01-identity.md).
+- Archive uploads with automatic cleanup require a kernel that advertises
+  guarded package cleanup (`X-Plinth-Guarded-Package-Cleanup: true` on
+  `GET /api/packages?limit=1`). The pre-upload probe requires
+  `packages.read` in addition to the upload's `packages.install`. For an
+  older kernel, explicitly pass `--keep-driver` if you intend to retain
+  uploaded packages; otherwise the harness exits before uploading.
 
 ### Easy tier (1 min, low concurrency, smoke)
 
@@ -162,7 +168,7 @@ pre-existing async-bridge requeue spin in the outer coroutine loop
 --depth        10  # cap.call chain depth per call
 --duration     10m # harness lifetime
 --driver-zip   path/to/custom.zip   # skip default driver install
---keep-driver  # don't uninstall on exit (useful for kernel state inspection)
+--keep-driver  # retain driver and sidecar on exit, even after setup failure
 ```
 
 ## What it exercises (and what it does not)
@@ -173,8 +179,21 @@ LH-0 drives these surfaces:
   `fixtures/driver.zip`).
 - `GET /ws/events` + `{type:"auth",token:...}` — per worker.
 - `{type:"call",signature:"lh0:1:chain",...}` — continuously.
-- `DELETE /api/packages/{id}?confirm=true` — once, at exit (unless
-  `--keep-driver`).
+- `GET /api/packages` — final package-state histogram, including on
+  SIGINT/SIGTERM after setup completes.
+- `DELETE /api/packages/{id}?confirm=current` with
+  `X-Plinth-Require-Current-Package: true` — at exit (including setup
+  failure) for each package explicitly reported as a committed fresh
+  install owned by this run. Upgrades and installs with unknown ownership
+  are retained. The sidecar, if installed, is cleaned up before the driver;
+  `--keep-driver` disables both automatic uninstalls. If the package ID
+  is no longer current, guarded cleanup rejects it rather than removing
+  a replacement version.
+
+After workers stop on duration expiry or SIGINT/SIGTERM, the harness uses
+independent, bounded diagnostic deadlines to collect the final histogram
+and, for ws-fanout, sidecar counters and broker audit counts. A failed
+required diagnostic makes the run non-clean (exit 1).
 
 Under `--tier=async`, LH-0.1 additionally exercises:
 - `{type:"call",signature:"lh0:1:js_stress",args:["<script>"]}` — continuously.

@@ -275,16 +275,21 @@ overrides M_p), `--burst-size K`, `--payload-bytes B`, `--duration`,
 ### 6.3 Exit codes
 
 - `0` — clean run: zero worker-level WS errors, zero WS-subscriber
-  parse errors, zero sidecar handler errors, zero
-  `realtime.broker.subscribe_denied` / `dispatch_skipped` audit
-  events recorded, observed/emitted ratio ≥ 0.99 across WS
-  subscribers, sidecar observed/emitted ratio ≥ 0.99.
-- `1` — worker, WS subscriber, or sidecar errors observed; summary
-  prints breakdown.
+  parse errors, zero sidecar handler errors, zero counts for each
+  sampled broker/realtime audit action, observed/emitted ratio ≥ 0.99
+  across WS subscribers, sidecar observed/emitted ratio ≥ 0.99.
+  Required diagnostics (including the package-state histogram) must
+  be collected successfully.
+- `1` — worker, WS subscriber, or sidecar errors observed, unmet
+  observation ratio, nonzero audit count or incomplete required
+  diagnostics; summary prints breakdown.
 - `2` — setup failure (package install failed, RBAC grant failed, WS
   dial failed, sidecar handler install failed).
 
-Matches LH-0 / LH-1 convention.
+Matches LH-0 / LH-1 convention. After duration expiry or SIGINT/SIGTERM
+during a run, producers stop first; subscribers receive a short drain
+grace, and the sidecar read, audit sampling and package snapshot use
+bounded deadlines independent of the cancelled producer context.
 
 ## 7. Success criteria
 

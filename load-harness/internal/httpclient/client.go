@@ -436,12 +436,15 @@ func (c *Client) QueryAuditCount(action string, _ time.Time) (int, error) {
 			resp.StatusCode, string(bodyBytes))
 	}
 	var out struct {
-		Total int `json:"total"`
+		Total *int `json:"total"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return 0, err
 	}
-	return out.Total, nil
+	if out.Total == nil || *out.Total < 0 {
+		return 0, fmt.Errorf("audit query: missing or invalid total")
+	}
+	return *out.Total, nil
 }
 
 // GrantRule POSTs /api/groups/{groupID}/rules with {"rule": rule}.
