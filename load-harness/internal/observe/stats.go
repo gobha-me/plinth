@@ -223,23 +223,37 @@ func (r *SubscriberRecorder) Summary() SubscriberSummary {
 	return s
 }
 
-// Print emits a human-readable subscriber summary to stdout. emitted
-// is the producer-side sum of successful burst returns (known only
-// after all workers exit); pass 0 to skip the ratio line.
+// PrintForSubscribers prints a summary for a fleet with IDs 0 through
+// subCount-1, including subscribers that received no notifications.
+func (r *SubscriberRecorder) PrintForSubscribers(emitted, subCount int) {
+	s := r.Summary()
+	for id := 0; id < subCount; id++ {
+		if _, observed := s.PerSub[id]; !observed {
+			s.PerSub[id] = SubscriberPerSub{}
+		}
+	}
+	s.print(emitted, subCount)
+}
+
+// Print emits a subscriber summary using the IDs observed by this recorder.
+// Pass 0 for emitted to skip the ratio line.
 func (r *SubscriberRecorder) Print(emitted int) {
 	s := r.Summary()
+	s.print(emitted, len(s.PerSub))
+}
+
+func (s SubscriberSummary) print(emitted, subCount int) {
 	fmt.Printf("\n── subscriber summary ──\n")
 	fmt.Printf("  notifies observed : %d\n", s.Observed)
 	fmt.Printf("  parse errors      : %d\n", s.ParseErrs)
-	if emitted > 0 && len(s.PerSub) > 0 {
+	if emitted > 0 && subCount > 0 {
 		// Each subscriber should see every emitted notify under PG
 		// LISTEN broadcast semantics; ratio is averaged across
 		// subscribers.
-		perSubExpected := float64(emitted)
-		avgObserved := float64(s.Observed) / float64(len(s.PerSub))
+		avgObserved := float64(s.Observed) / float64(subCount)
 		fmt.Printf("  emitted (producer): %d\n", emitted)
 		fmt.Printf("  avg observed/sub  : %.0f (ratio %.4f)\n",
-			avgObserved, avgObserved/perSubExpected)
+			avgObserved, avgObserved/float64(emitted))
 	}
 	if s.Observed > 0 {
 		fmt.Printf("  lag p50           : %s\n", s.P50)
