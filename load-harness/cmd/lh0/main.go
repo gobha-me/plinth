@@ -496,12 +496,12 @@ func runWithWSCloser(closeWS func(*wssub.Subscriber)) int {
 
 	if profile.Name == "storm" {
 		emitted := int(atomic.LoadInt64(&emittedCount))
-		subRec.Print(emitted)
+		subRec.PrintForSubscribers(emitted, profile.Subscribers)
 		exitCode = stormExitCode(rec, subRec, emitted, profile.Subscribers)
 	}
 	if profile.Name == "ws-fanout" {
 		emitted := int(atomic.LoadInt64(&emittedCount))
-		subRec.Print(emitted)
+		subRec.PrintForSubscribers(emitted, profile.Subscribers)
 		printSidecar(sidecarResult, emitted, profile.JsSubscribers)
 		printAuditCounts(auditCounts)
 		exitCode = wsFanoutExitCode(rec, subRec, sidecarResult,
